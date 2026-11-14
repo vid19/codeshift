@@ -1,0 +1,14 @@
+# experiment output: large, regenerable, never commit
+runs/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# secrets
+.env
+
+# macOS
+.DS_Store
