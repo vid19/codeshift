@@ -72,6 +72,54 @@ Each run writes to `runs/<repo>__<M>-<C>-<R>__<seed>/`:
 | `codeshift/trace.py` | Trace Logger |
 | `run.py` | CLI |
 
+## Optional LLM Planner
+
+The Analyzer always runs. `--planner off` (the default) keeps its deterministic
+migration order and makes no Planner API calls. `--planner on` sends the Analyzer's
+file metadata, dependency graph, symbols, and order to a separate Planner using
+the shared LLM client. Its default model is Anthropic `claude-haiku-5-5`.
+`--planner-model` controls the Planner independently of the Migration Agent's
+existing `--provider` and `--model` flags.
+
+```bash
+# Existing offline smoke pipeline; Planner is OFF by default
+python run.py --config configs/braces.json --provider fake --no-strict
+
+# Test real LLM planning only; requires exported ANTHROPIC_API_KEY
+python run.py --config configs/braces.json --planner on --planner-only
+
+# Inspect the deterministic plan with no API calls
+python run.py --config configs/braces.json --planner off --planner-only
+
+# Real Planner with fake Migration Agent (only planning incurs API usage)
+python run.py --config configs/braces.json --planner on --provider fake --no-strict
+```
+
+Planner-only execution analyzes the original repository read-only, saves artifacts,
+and exits before working-copy preparation, validation, or Migration Agent creation.
+`.env` files are not loaded automatically; export credentials in your shell.
+
+The Planner returns JSON shaped as `{"tasks": [{"file": "lib/a.js",
+"constraints": ["Preserve CommonJS"], "rationale": "Shared types first"}]}`.
+Both modes produce the same `MigrationPlan(tasks: list[MigrationTask])` passed
+to the Orchestrator. OFF tasks use Analyzer order, empty constraints, and rationale
+`"Analyzer-derived order"`; ON tasks use validated LLM output. JSON is used only
+at the API and artifact boundaries. In `plan.json`, this common structure appears
+under `plan`, separate from mode, usage, and other execution metadata.
+The tasks array defines execution order. Every source file must appear exactly
+once, with no unknown files. Malformed output stops the run; it does not silently
+fall back to the Analyzer order. Constraints go into migration and repair prompts.
+There is no replanning or additional task dependency machinery.
+
+`plan.json` records tasks, raw response, Planner mode/model, actual token usage,
+wall time, Analyzer order, and execution order. Planner events also appear in
+`trace.jsonl`; full migration results include the Planner artifact separately
+from Migration Agent token totals. Invalid JSON/coverage retains the response
+and paid usage in the failure artifact. Planner ON and Planner-only runs use
+separate run-directory suffixes.
+
+Run mocked/offline checks with `python -m unittest discover -s tests -v`.
+
 ## Phase 2: what to build next
 
 The slots are defined and two are implemented as working examples. Each stub

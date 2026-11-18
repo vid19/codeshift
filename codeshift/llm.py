@@ -1,7 +1,7 @@
 """Migration Agent: prompt construction, the model call, and response parsing.
 
 One of only two LLM components in the system (the other is the Migration
-Planner, which Phase 1 replaces with the analyzer's topological order).
+Planner in planner.py).
 
 Providers:
   anthropic  real calls, needs ANTHROPIC_API_KEY
@@ -145,18 +145,18 @@ class LLMClient:
                 raise SystemExit("ANTHROPIC_API_KEY is not set.")
             self._client = anthropic.Anthropic()
 
-    def complete(self, user_prompt: str) -> AgentResponse:
+    def complete(self, user_prompt: str, system_prompt: str | None = None) -> AgentResponse:
         if self.provider == "fake":
             return self._fake(user_prompt)
-        return self._anthropic(user_prompt)
+        return self._anthropic(user_prompt, system_prompt)
 
     # -- providers ---------------------------------------------------------
 
-    def _anthropic(self, user_prompt: str) -> AgentResponse:
+    def _anthropic(self, user_prompt: str, system_prompt: str | None = None) -> AgentResponse:
         kwargs = {
             "model": self.model,
             "max_tokens": self.max_tokens,
-            "system": SYSTEM_PROMPT,
+            "system": SYSTEM_PROMPT if system_prompt is None else system_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
         }
         if self.temperature is not None:

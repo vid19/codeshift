@@ -16,6 +16,7 @@ import time
 
 from codeshift.analyzer import analyze
 from codeshift.llm import LLMClient
+from codeshift.planner import plan_migration
 from codeshift.orchestrator import Orchestrator, prepare_working_copy
 from codeshift.strategies import build_context, build_memory
 from codeshift.trace import Trace
@@ -33,6 +34,12 @@ def main() -> int:
     p.add_argument("--provider", default="anthropic", choices=["anthropic", "fake"])
     p.add_argument("--model", default="claude-haiku-5-5",
                    help="cheap model while developing; switch for real runs")
+    p.add_argument("--planner", choices=["on", "off"], default="off",
+                   help="enable the LLM planner (default: analyzer order, no planner calls)")
+    p.add_argument("--planner-model", default="claude-haiku-5-5",
+                   help="Anthropic planner model, independent of --model")
+    p.add_argument("--planner-only", action="store_true",
+                   help="save planning artifacts and exit before migration")
     p.add_argument("--max-repairs", type=int, default=3)
     p.add_argument("--context-budget", type=int, default=16000, help="tokens")
     p.add_argument("--checkpoint-every", type=int, default=0,
@@ -52,16 +59,50 @@ def main() -> int:
         return 2
 
     tag = f"{cfg['repo']}__{args.memory}-{args.context}-{args.repair}__{args.seed_label}"
+    if args.planner == "on":
+        tag += "__planner-on"
+    if args.planner_only:
+        tag += "__planner-only"
     run_dir = os.path.join(args.runs_dir, tag)
     work_dir = os.path.join(run_dir, "work")
     os.makedirs(run_dir, exist_ok=True)
 
-    print(f"[{tag}] preparing working copy")
-    prepare_working_copy(source_repo, work_dir)
+    if not args.planner_only:
+        print(f"[{tag}] preparing working copy")
+        prepare_working_copy(source_repo, work_dir)
 
-    index = analyze(work_dir, cfg["source_dirs"],
+    index = analyze(source_repo if args.planner_only else work_dir, cfg["source_dirs"],
                     cfg.get("extra_files", []), cfg.get("exclude", []))
     print(f"[{tag}] {len(index)} source files; order: {', '.join(index.order)}")
+
+    trace = Trace(os.path.join(run_dir, "trace.jsonl"))
+    trace.log("planner_start", mode=args.planner,
+              model=args.planner_model if args.planner == "on" else None,
+              planner_only=args.planner_only)
+    try:
+        planning = plan_migration(index, args.planner, args.planner_model)
+    except (Exception, SystemExit) as exc:
+        failed = getattr(exc, "planner_result", None)
+        artifact = {"mode": args.planner, "status": "failed", "error": str(exc)}
+        if failed is not None:
+            artifact.update(failed.to_dict())
+        with open(os.path.join(run_dir, "plan.json"), "w") as fh:
+            json.dump(artifact, fh, indent=2)
+        trace.log("planner_failed", **artifact)
+        trace.close()
+        print(f"Planning failed: {exc}", file=sys.stderr)
+        return 2
+    planner_artifact = planning.to_dict()
+    planner_artifact.update(status="ok", planner_only=args.planner_only,
+                            analyzer_order=index.order,
+                            execution_order=[t.file for t in planning.plan.tasks])
+    with open(os.path.join(run_dir, "plan.json"), "w") as fh:
+        json.dump(planner_artifact, fh, indent=2)
+    trace.log("planner_complete", **planner_artifact)
+    if args.planner_only:
+        trace.close()
+        print(f"[{tag}] plan saved to {run_dir}/plan.json; migration not started")
+        return 0
 
     validator = Validator(work_dir, cfg["source_dirs"], cfg.get("extra_files", []),
                           cfg["test_command"], strict=not args.no_strict)
@@ -72,7 +113,6 @@ def main() -> int:
         print(f"[{tag}] warning: tests do not pass before migration; "
               f"behaviour preservation cannot be measured", file=sys.stderr)
 
-    trace = Trace(os.path.join(run_dir, "trace.jsonl"))
     orch = Orchestrator(
         work_dir=work_dir, index=index, validator=validator,
         memory=build_memory(args.memory), context=build_context(args.context),
@@ -80,6 +120,7 @@ def main() -> int:
         trace=trace, repair=args.repair, max_repairs=args.max_repairs,
         context_budget=args.context_budget,
         checkpoint_every=args.checkpoint_every,
+        plan=planning.plan,
     )
 
     t0 = time.time()
@@ -87,6 +128,7 @@ def main() -> int:
     trace.close()
 
     summary = result.summary()
+    summary["planner"] = planner_artifact
     summary["repo"] = cfg["repo"]
     summary["pre_migration_tests_ok"] = pre.ok
     with open(os.path.join(run_dir, "result.json"), "w") as fh:

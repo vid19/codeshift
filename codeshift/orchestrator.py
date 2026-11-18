@@ -23,6 +23,7 @@ from .analyzer import analyze
 from .llm import (AgentResponse, LLMClient, Usage, build_migration_prompt,
                   build_repair_prompt)
 from .strategies import Context, Memory
+from .planner import MigrationPlan, plan_migration
 from .trace import Trace
 from .validator import Validator
 
@@ -80,7 +81,7 @@ def prepare_working_copy(source_repo: str, dest: str) -> str:
         ignore=shutil.ignore_patterns("node_modules", ".git"),
         symlinks=True,
     )
-    src_modules = os.path.join(source_repo, "node_modules")
+    src_modules = os.path.join(os.path.abspath(source_repo), "node_modules")
     if os.path.isdir(src_modules):
         os.symlink(src_modules, os.path.join(dest, "node_modules"))
 
@@ -100,7 +101,10 @@ class Orchestrator:
     def __init__(self, work_dir: str, index, validator: Validator,
                  memory: Memory, context: Context, llm: LLMClient,
                  trace: Trace, repair: str = "R1", max_repairs: int = 3,
-                 context_budget: int = 16000, checkpoint_every: int = 0):
+                 context_budget: int = 16000, checkpoint_every: int = 0,
+                 plan: MigrationPlan | None = None):
+        self.plan = plan if plan is not None else plan_migration(index).plan
+        self.task_constraints = {t.file: t.constraints for t in self.plan.tasks}
         self.work = work_dir
         self.index = index
         self.validator = validator
@@ -123,7 +127,8 @@ class Orchestrator:
         started = time.time()
         self.trace.log("run_start", **cfg, files=len(self.index.order))
 
-        for i, rel_path in enumerate(self.index.order, 1):
+        order = [t.file for t in self.plan.tasks]
+        for i, rel_path in enumerate(order, 1):
             print(f"  [{i}/{len(self.index.order)}] {rel_path} ...",
                   end="", flush=True)
             outcome = self._migrate_one(rel_path, i)
@@ -175,6 +180,9 @@ class Orchestrator:
                        context_chars=len(ctx), memory_chars=len(mem))
 
         prompt = build_migration_prompt(rel_path, source, ctx, mem)
+        constraints = self.task_constraints.get(rel_path, [])
+        if constraints:
+            prompt = "## Migration constraints\n" + json.dumps(constraints) + "\n\n" + prompt
         resp = self.llm.complete(prompt)
         out.usage.add(resp.usage)
         if not resp.code.strip():
@@ -215,7 +223,10 @@ class Orchestrator:
 
         while file_errors and out.repair_iterations < self.max_repairs:
             out.repair_iterations += 1
-            fix = self.llm.complete(build_repair_prompt(ts_rel, current, file_errors))
+            repair_prompt = build_repair_prompt(ts_rel, current, file_errors)
+            if constraints:
+                repair_prompt = "## Migration constraints\n" + json.dumps(constraints) + "\n\n" + repair_prompt
+            fix = self.llm.complete(repair_prompt)
             out.usage.add(fix.usage)
             if not fix.code.strip():
                 break
