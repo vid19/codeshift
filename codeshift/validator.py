@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -21,6 +22,24 @@ _TSC_LINE = re.compile(
 )
 
 TSCONFIG_NAME = "tsconfig.codeshift.json"
+
+
+def normalize_path(path: str, root: str | None = None) -> str:
+    path = posixpath.normpath(path.replace("\\", "/"))
+    if root and posixpath.isabs(path):
+        path = posixpath.relpath(path, os.path.abspath(root).replace("\\", "/"))
+    return path
+
+
+def _output_text(value) -> str:
+    return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (value or "")
+
+
+def _limited_output(out: str) -> tuple[str, bool]:
+    marker = "[output truncated; showing final characters]\n"
+    if len(out) > 20000:
+        return marker + out[-(20000 - len(marker)):], True
+    return out, False
 
 
 @dataclass
@@ -42,9 +61,15 @@ class CompileResult:
     config_errors: list[str] = field(default_factory=list)
     raw: str = ""
 
+    execution_failure: str | None = None
+    returncode: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    root: str | None = None
+
     def for_file(self, rel_path: str) -> list[TypeError_]:
-        stem = os.path.splitext(rel_path)[0]
-        return [e for e in self.errors if os.path.splitext(e.file)[0].endswith(stem)]
+        target = normalize_path(rel_path, self.root)
+        return [e for e in self.errors if normalize_path(e.file, self.root) == target]
 
 
 @dataclass
@@ -53,12 +78,15 @@ class TestResult:
     passed: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     raw: str = ""
+    output_truncated: bool = False
 
 
 class Validator:
     def __init__(self, root: str, source_dirs: list[str], extra_files: list[str],
                  test_command: str, strict: bool = True, timeout: int = 900):
-        self.root = root
+        # Compiler commands run with cwd=self.root; keep the resolved local
+        # executable absolute so relative run directories are not prefixed twice.
+        self.root = os.path.abspath(root)
         self.source_dirs = source_dirs
         self.extra_files = extra_files
         self.test_command = test_command
@@ -134,27 +162,42 @@ class Validator:
         if not os.path.exists(os.path.join(self.root, TSCONFIG_NAME)):
             self._write_tsconfig()
 
-        proc = subprocess.run(
-            f"{self.tsc} --noEmit -p {TSCONFIG_NAME}",
-            cwd=self.root, shell=True, capture_output=True, text=True,
-            timeout=self.timeout,
-        )
-        out = (proc.stdout or "") + (proc.stderr or "")
+        try:
+            proc = subprocess.run(
+                f"{self.tsc} --noEmit -p {TSCONFIG_NAME}",
+                cwd=self.root, shell=True, capture_output=True, text=True,
+                timeout=self.timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stdout, stderr = _output_text(exc.stdout), _output_text(exc.stderr)
+            return CompileResult(False, raw=stdout + stderr, stdout=stdout, stderr=stderr,
+                                 execution_failure=f"Compiler timed out after {self.timeout}s",
+                                 root=self.root)
+        except OSError as exc:
+            return CompileResult(False, execution_failure=f"Compiler execution failed: {exc}",
+                                 root=self.root)
+        stdout, stderr = proc.stdout or "", proc.stderr or ""
+        out = stdout + stderr
         errors, config_errors = [], []
         for line in out.splitlines():
             line = line.strip()
             m = _TSC_LINE.match(line)
             if m:
                 errors.append(TypeError_(
-                    file=m.group("file").strip(), line=int(m.group("line")),
+                    file=normalize_path(m.group("file").strip(), self.root), line=int(m.group("line")),
                     col=int(m.group("col")), code=m.group("code"),
                     message=m.group("msg").strip(),
                 ))
             elif line.startswith("error TS"):
                 # project-level problem: bad config, missing file, bad option
                 config_errors.append(line)
-        return CompileResult(ok=not errors and not config_errors,
-                             errors=errors, config_errors=config_errors, raw=out)
+        execution_failure = None
+        if proc.returncode != 0 and not errors and not config_errors:
+            execution_failure = f"Compiler exited with status {proc.returncode} without recognized diagnostics"
+        return CompileResult(ok=proc.returncode == 0 and not errors and not config_errors,
+                             errors=errors, config_errors=config_errors, raw=out,
+                             execution_failure=execution_failure, returncode=proc.returncode,
+                             stdout=stdout, stderr=stderr, root=self.root)
 
     # -- tier 2: behaviour -------------------------------------------------
 
@@ -170,7 +213,10 @@ class Validator:
                 self.test_command, cwd=self.root, shell=True,
                 capture_output=True, text=True, timeout=self.timeout, env=env,
             )
-        except subprocess.TimeoutExpired:
-            return TestResult(ok=False, raw="test command timed out")
+        except subprocess.TimeoutExpired as exc:
+            out = "test command timed out\n" + _output_text(exc.stdout) + _output_text(exc.stderr)
+            raw, truncated = _limited_output(out)
+            return TestResult(ok=False, raw=raw, output_truncated=truncated)
         out = (proc.stdout or "") + (proc.stderr or "")
-        return TestResult(ok=proc.returncode == 0, raw=out[-20000:])
+        raw, truncated = _limited_output(out)
+        return TestResult(ok=proc.returncode == 0, raw=raw, output_truncated=truncated)

@@ -9,6 +9,7 @@ Use --provider fake to exercise the whole pipeline with no API key and no cost.
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 import os
 import sys
@@ -40,7 +41,7 @@ def main() -> int:
                    help="Anthropic planner model, independent of --model")
     p.add_argument("--planner-only", action="store_true",
                    help="save planning artifacts and exit before migration")
-    p.add_argument("--max-repairs", type=int, default=3)
+    p.add_argument("--max-repairs", type=int, default=2)
     p.add_argument("--context-budget", type=int, default=16000, help="tokens")
     p.add_argument("--checkpoint-every", type=int, default=0,
                    help="run the test suite every N accepted files (0 = only at the end)")
@@ -124,8 +125,14 @@ def main() -> int:
     )
 
     t0 = time.time()
-    result = orch.run()
-    trace.close()
+    try:
+        result = orch.run()
+    except RuntimeError as exc:
+        trace.log("run_failed", error=str(exc))
+        print(str(exc), file=sys.stderr)
+        return 2
+    finally:
+        trace.close()
 
     summary = result.summary()
     summary["planner"] = planner_artifact
@@ -133,7 +140,7 @@ def main() -> int:
     summary["pre_migration_tests_ok"] = pre.ok
     with open(os.path.join(run_dir, "result.json"), "w") as fh:
         json.dump({"summary": summary,
-                   "files": [o.__dict__ for o in result.outcomes]},
+                   "files": [asdict(o) for o in result.outcomes]},
                   fh, indent=2, default=str)
 
     print(f"\n=== {tag} ===")
@@ -143,11 +150,13 @@ def main() -> int:
     tsc_line = "pass" if summary["final_compile_ok"] else f"FAIL ({summary['final_errors']} errors)"
     print(f"  final tsc            {tsc_line}")
     print(f"  tests after          {'pass' if summary['tests_ok'] else 'FAIL'}")
+    print(f"  final repair attempts {summary['final_repair_iterations']}")
+    print(f"  migration success    {summary['migration_success']}")
     print(f"  LLM calls            {summary['llm_calls']}")
     print(f"  tokens in/out        {summary['input_tokens']:,} / {summary['output_tokens']:,}")
     print(f"  wall time            {time.time() - t0:.1f}s")
     print(f"  artifacts            {run_dir}/")
-    return 0
+    return 0 if summary["migration_success"] else 1
 
 
 if __name__ == "__main__":

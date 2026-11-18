@@ -9,6 +9,7 @@ from codeshift.analyzer import RepoIndex, SourceFile
 from codeshift.llm import AgentResponse, LLMClient, Usage
 from codeshift.planner import MigrationTask, MigrationPlan, plan_migration, validate_plan
 import run
+from codeshift.validator import CompileResult, TestResult
 
 def make_index(root='.'):
     return RepoIndex(root, {'a.js': SourceFile('a.js'),
@@ -106,9 +107,8 @@ class PlannerTests(unittest.TestCase):
             with patch('sys.argv', ['run.py', '--config', str(cfg), '--provider', 'fake',
                                     '--no-strict', '--runs-dir', str(root/'runs')]), \
                  patch('run.Validator') as validator, patch('codeshift.planner.LLMClient') as planner:
-                validator.return_value.test.return_value = SimpleNamespace(ok=True)
-                validator.return_value.compile.return_value = SimpleNamespace(
-                    ok=True, errors=[], config_errors=[], for_file=lambda path: [])
+                validator.return_value.test.return_value = TestResult(ok=True)
+                validator.return_value.compile.return_value = CompileResult(ok=True)
                 self.assertEqual(run.main(), 0)
                 planner.assert_not_called()
             artifact = json.loads(next((root/'runs').rglob('result.json')).read_text())
@@ -125,19 +125,19 @@ class PlannerTests(unittest.TestCase):
             for file in idx.files:
                 (Path(tmp)/file).write_text('module.exports = 1;')
             validator = Mock()
-            validator.compile.return_value = SimpleNamespace(ok=True, errors=[])
-            validator.test.return_value = SimpleNamespace(ok=True)
+            validator.compile.return_value = CompileResult(ok=True)
+            validator.test.return_value = TestResult(ok=True)
             llm = Mock(model='fake', provider='fake')
             llm.complete.return_value = AgentResponse('')
             tasks = [MigrationTask(**task('b.js')), MigrationTask(**task('a.js'))]
             orch = Orchestrator(tmp, idx, validator, build_memory('M0'), build_context('C0'),
-                                llm, Mock(), plan=MigrationPlan(tasks))
+                                llm, Mock(path=str(Path(tmp)/"trace.jsonl")), plan=MigrationPlan(tasks))
             orch._rollback = Mock(side_effect=lambda out, snap: out)
             result = orch.run()
             self.assertEqual([o.rel_path for o in result.outcomes], ['b.js', 'a.js'])
             self.assertIn('Preserve CommonJS', llm.complete.call_args_list[0].args[0])
             self.assertEqual(idx.order, ['a.js', 'b.js'])
-            orch = Orchestrator(tmp, idx, validator, build_memory('M0'), build_context('C0'), llm, Mock())
+            orch = Orchestrator(tmp, idx, validator, build_memory('M0'), build_context('C0'), llm, Mock(path=str(Path(tmp)/'trace.jsonl')))
             orch._migrate_one = Mock(side_effect=lambda f, i: FileOutcome(f, 'accepted'))
             result = orch.run()
             self.assertEqual([o.rel_path for o in result.outcomes], idx.order)
