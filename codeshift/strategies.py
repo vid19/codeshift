@@ -169,27 +169,41 @@ class C1_DirectDependencies(Context):
         sf = index.get(rel_path)
         budget_chars = budget_tokens * 4          # ~4 chars per token
         used, parts, included = 0, [], []
+        skipped: list[dict] = []                  # neighbours left out, and why
 
-        for neighbour in list(sf.imports) + list(sf.importers):
-            if neighbour == rel_path:
-                continue
+        # Imports first, then importers. A file in an import cycle appears in
+        # both lists; keep only its first (import) occurrence so it is not
+        # packed twice.
+        neighbours: list[str] = []
+        for n in list(sf.imports) + list(sf.importers):
+            if n != rel_path and n not in neighbours:
+                neighbours.append(n)
+
+        for neighbour in neighbours:
             path = index.abs_path(neighbour)
             # a neighbour may already be migrated, so try .ts first
             ts = os.path.splitext(path)[0] + ".ts"
             path = ts if os.path.exists(ts) else path
             if not os.path.exists(path):
+                skipped.append({"file": neighbour, "reason": "missing"})
                 continue
             with open(path, encoding="utf-8", errors="ignore") as fh:
                 text = fh.read()
-            if used + len(text) > budget_chars:
-                continue
             rel_shown = os.path.relpath(path, index.root).replace(os.sep, "/")
             role = "imported by this file" if neighbour in sf.imports else "imports this file"
-            parts.append(f"--- {rel_shown} ({role}) ---\n{text}")
+            block = f"--- {rel_shown} ({role}) ---\n{text}"
+            # Whole files only (that is what C1 means): a neighbour that does
+            # not fit is dropped, not truncated. The header counts too.
+            if used + len(block) > budget_chars:
+                skipped.append({"file": rel_shown, "reason": "budget",
+                                "chars": len(block)})
+                continue
+            parts.append(block)
             included.append(rel_shown)
-            used += len(text)
+            used += len(block)
 
-        self._last = {"files": included, "chars": used}
+        self._last = {"files": included, "chars": used,
+                      "budget_chars": budget_chars, "skipped": skipped}
         if not parts:
             return ""
         return ("Related files, for reference only. Do not modify them.\n\n"
