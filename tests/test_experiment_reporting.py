@@ -3,13 +3,31 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from codeshift.analyzer import analyze
+from codeshift.analyzer import RepoIndex, SourceFile, analyze
 from codeshift.orchestrator import FileOutcome, RunResult
 from codeshift.reporting import test_comparison as compare_tests, type_quality
+from codeshift.strategies import build_memory
 from codeshift.validator import TestResult
 
 
 class ExperimentTests(unittest.TestCase):
+    def test_same_named_symbols_remain_scoped_and_memory_rolls_back(self):
+        memory = build_memory("M2")
+        index = RepoIndex(".", {"main.js": SourceFile("main.js", imports=["first.js"])}, [])
+        decision = {"symbol": "parse", "type": "number"}
+        memory.record("first.ts", [decision], constraints=["keep exports"], resolved_errors=[{"code": "TS2322"}])
+        snapshot = memory.checkpoint()
+        memory.record("second.ts", [{"symbol": "parse", "type": "string"}])
+        prompt = memory.recall("main.js", index)
+        self.assertIn("number", prompt)
+        self.assertNotIn("string", prompt)
+        [record] = memory.recalled_records()
+        self.assertEqual(record["resolved_errors"], [{"code": "TS2322"}])
+        self.assertEqual(record["constraints"], ["keep exports"])
+        memory.restore(snapshot)
+        index.files["main.js"].imports = ["second.js"]
+        self.assertEqual(memory.recall("main.js", index), "")
+
     def test_analyzer_resolves_dependency_through_symlink(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

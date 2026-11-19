@@ -368,6 +368,7 @@ class Orchestrator:
 
         ctx = self.context.select(rel_path, self.index, self.context_budget)
         mem = self.memory.recall(rel_path, self.index)
+        self.trace.log("memory_recalled", file=rel_path, records=self.memory.recalled_records())
         out.context_files = self.context.last_selection().get("files", [])
 
         self.trace.log("migrate_start", file=rel_path, position=position,
@@ -419,6 +420,7 @@ class Orchestrator:
                        input_tokens=resp.usage.input_tokens,
                        output_tokens=resp.usage.output_tokens)
 
+        resolved = []
         current = resp.code
         decisions = resp.decisions
 
@@ -428,6 +430,8 @@ class Orchestrator:
                 repair_prompt = build_repair_prompt_with_context(ts_rel, current, file_errors, ctx)
             else:
                 repair_prompt = build_repair_prompt(ts_rel, current, file_errors)
+            if mem:
+                repair_prompt = "## Decisions already made\n" + mem + "\n\n" + repair_prompt
             if constraints:
                 repair_prompt = "## Migration constraints\n" + json.dumps(constraints) + "\n\n" + repair_prompt
             fix = self._model_call(repair_prompt, "task_repair", ts_rel, out.repair_iterations)
@@ -435,13 +439,16 @@ class Orchestrator:
             if not fix.code.strip():
                 break
             current = fix.code
-            decisions = fix.decisions or decisions
+            decisions = fix.decisions
             _write(abs_ts, current)
             res = self._compile("task", file=rel_path, iteration=out.repair_iterations)
             if self._infrastructure_failed(res):
                 self._rollback(out, mem_snapshot)
                 self._abort_compiler(res, rel_path)
+            previous_errors = file_errors
             file_errors = self._task_errors(res, ts_rel, rel_path, shape, out.repair_iterations)
+            remaining = {(e.code, e.message) for e in file_errors}
+            resolved.extend(asdict(e) for e in previous_errors if (e.code, e.message) not in remaining)
             self.trace.log("validate", file=rel_path,
                            iteration=out.repair_iterations, decisions=fix.decisions,
                            errors=len(file_errors),
@@ -458,7 +465,9 @@ class Orchestrator:
         _git(["-c", "user.email=codeshift@local", "-c", "user.name=codeshift",
               "commit", "-q", "-m", f"migrate {rel_path}"], self.work)
         self.export_shapes[ts_rel] = shape
-        self.memory.record(ts_rel, decisions)
+        record = self.memory.record(ts_rel, decisions, constraints=constraints, resolved_errors=resolved)
+        if record is not None:
+            self.trace.log("memory_written", file=ts_rel, record=record)
         out.status = "accepted"
         self.trace.log("file_accepted", file=rel_path,
                        repairs=out.repair_iterations,

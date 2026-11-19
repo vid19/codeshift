@@ -271,6 +271,17 @@ Other output formats still report suite status.
 assertions. Assertion counts identify code to review for safety. The summary
 also records whether the generated compiler config changed during the run.
 
+### M2 dependency memory
+
+M2 stores accepted type decisions, constraints, and resolved diagnostics by
+module. Migration and per-file repair prompts receive available records for
+direct imports. The trace records `memory_written` and `memory_recalled`.
+
+```bash
+python run.py --config configs/braces.json --memory M2 --context C0 --repair R1 \
+  --planner off --provider anthropic --model claude-haiku-5-5 --seed-label memory-1
+```
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -323,9 +334,8 @@ migration quality on additional repositories.
 | `codeshift/reporting.py` | Provenance, test comparisons, migration coverage, and type-quality counts. |
 | `run.py`, `configs/` | CLI, artifact serialization, and repository setup. |
 
-The shared baseline uses M0, C0, and R1. The branch also retains the existing
-C1, R0, and initial M2 implementations, and C2 (symbol slice: signatures of the
-imported symbols with bodies elided, the types they reference, and call sites of
-this file's exports, packed in that priority order). The CLI rejects M1, M3, and
-R2 before migration. `runs/` is gitignored. Share selected summaries and diagnostic
-excerpts from the run artifacts.
+The shared baseline uses M0, C0, and R1. M2, C1, C2, and R0 are also available.
+C2 includes the signatures of imported symbols, the types those signatures
+reference, and call sites of the current file's exports, in that priority order.
+The CLI rejects M1, M3, and R2 before migration. `runs/` is gitignored. Share
+selected summaries and diagnostic excerpts from the run artifacts.
