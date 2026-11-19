@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from codeshift.analyzer import RepoIndex, SourceFile
 from codeshift.llm import AgentResponse, LLMClient, Usage
@@ -62,15 +62,30 @@ class PlannerTests(unittest.TestCase):
     def test_shared_client_custom_prompt_and_default_are_independent(self):
         client = LLMClient('fake')
         client.provider = 'anthropic'
-        client._client = Mock()
-        client._client.messages.create.return_value = SimpleNamespace(
+        client._client = MagicMock()
+        client._client.messages.stream.return_value.__enter__.return_value.get_final_message.return_value = SimpleNamespace(
             content=[SimpleNamespace(type='text', text='{"tasks": []}')],
             usage=SimpleNamespace(input_tokens=3, output_tokens=4))
         response = client.complete('metadata', system_prompt='planner system')
         self.assertEqual(response.raw, '{"tasks": []}')
-        self.assertEqual(client._client.messages.create.call_args.kwargs['system'], 'planner system')
+        self.assertEqual(client._client.messages.stream.call_args.kwargs['system'], 'planner system')
         client.complete('migrate')
-        self.assertIn('You migrate JavaScript', client._client.messages.create.call_args.kwargs['system'])
+        self.assertIn('You migrate JavaScript', client._client.messages.stream.call_args.kwargs['system'])
+
+    def test_output_limit_preserves_usage_and_rejects_partial_response(self):
+        client = LLMClient("fake")
+        client.provider = "anthropic"
+        client._client = MagicMock()
+        raw = "```typescript\nexport const x = 1;\n```\n```json\n{"
+        client._client.messages.stream.return_value.__enter__.return_value.get_final_message.return_value = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=raw)],
+            usage=SimpleNamespace(input_tokens=100, output_tokens=16_000),
+            stop_reason="max_tokens", model="claude-haiku-5-5")
+        result = client.complete("repair")
+        self.assertEqual(result.stop_reason, "max_tokens")
+        self.assertEqual(result.raw, raw)
+        self.assertEqual(result.code, "")
+        self.assertEqual(result.usage.output_tokens, 16_000)
 
     def test_planner_only_no_working_copy_validator_or_migration_client(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,12 +122,14 @@ class PlannerTests(unittest.TestCase):
             with patch('sys.argv', ['run.py', '--config', str(cfg), '--provider', 'fake',
                                     '--no-strict', '--runs-dir', str(root/'runs')]), \
                  patch('run.Validator') as validator, patch('codeshift.planner.LLMClient') as planner:
+                validator.return_value.compiled_files.return_value = {"a.ts"}
                 validator.return_value.test.return_value = TestResult(ok=True)
                 validator.return_value.compile.return_value = CompileResult(ok=True)
                 self.assertEqual(run.main(), 0)
                 planner.assert_not_called()
             artifact = json.loads(next((root/'runs').rglob('result.json')).read_text())
             self.assertEqual(artifact['summary']['files_accepted'], 1)
+            self.assertFalse(artifact['summary']['config']['repair_context'])
             self.assertEqual(artifact['summary']['planner']['usage']['calls'], 0)
             self.assertTrue((source/'a.js').exists())
             self.assertTrue(next((root/'runs').rglob('a.ts')).exists())
@@ -125,6 +142,7 @@ class PlannerTests(unittest.TestCase):
             for file in idx.files:
                 (Path(tmp)/file).write_text('module.exports = 1;')
             validator = Mock()
+            validator.compiled_files.return_value = {"a.ts", "b.ts"}
             validator.compile.return_value = CompileResult(ok=True)
             validator.test.return_value = TestResult(ok=True)
             llm = Mock(model='fake', provider='fake')

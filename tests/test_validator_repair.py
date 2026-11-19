@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from codeshift.analyzer import RepoIndex, SourceFile
-from codeshift.llm import AgentResponse, Usage
+from codeshift.llm import AgentResponse, LLMClient, Usage, build_repair_prompt, build_repair_prompt_with_context
 from codeshift.orchestrator import FileOutcome, Orchestrator
 from codeshift.strategies import build_context, build_memory
 from codeshift.trace import Trace
@@ -26,21 +26,18 @@ class ValidatorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        with patch.object(Validator, '_resolve_tsc', return_value='tsc'):
+        with patch.object(Validator, '_resolve_tsc', return_value=['tsc']):
             self.validator = Validator(self.tmp.name, ['lib'], [], 'test command')
 
     def test_relative_working_copy_resolves_absolute_compiler_path(self):
-        root = Path(self.tmp.name)
+        root = Path(self.tmp.name)/'project with spaces'
         compiler = root/'node_modules/.bin/tsc'
         compiler.parent.mkdir(parents=True)
-        compiler.touch()
+        compiler.write_text('#!/bin/sh\nexit 0\n')
+        compiler.chmod(0o755)
         validator = Validator(os.path.relpath(root), ['lib'], [], 'unused')
-        self.assertEqual(validator.tsc, str(compiler))
-        with patch('codeshift.validator.subprocess.run', return_value=subprocess.CompletedProcess(
-            [], 0, '', '')) as command:
-            self.assertTrue(validator.compile().ok)
-        self.assertEqual(command.call_args.kwargs['cwd'], str(root))
-        self.assertTrue(command.call_args.args[0].startswith(str(compiler)))
+        self.assertEqual(validator.tsc, [str(compiler)])
+        self.assertTrue(validator.compile().ok)
 
     def test_nonzero_unrecognized_output_is_execution_failure(self):
         with patch('codeshift.validator.subprocess.run', return_value=subprocess.CompletedProcess(
@@ -85,6 +82,14 @@ class ValidatorTests(unittest.TestCase):
         result = CompileResult(False, [error(absolute)], root=self.tmp.name)
         self.assertEqual(len(result.for_file('lib/utils.ts')), 1)
 
+    def test_compiler_paths_from_real_and_linked_roots_match(self):
+        link = Path(self.tmp.name)/'alias'
+        actual = Path(self.tmp.name)/'actual'
+        actual.mkdir()
+        link.symlink_to(actual, target_is_directory=True)
+        result = CompileResult(False, [error(str(actual/'module.ts'))], root=str(link))
+        self.assertEqual(len(result.for_file('module.ts')), 1)
+
     def test_compilation_normalizes_absolute_diagnostics(self):
         path = str(Path(self.tmp.name)/'lib/a.ts')
         with patch('codeshift.validator.subprocess.run', return_value=subprocess.CompletedProcess(
@@ -125,6 +130,7 @@ class RepairTests(unittest.TestCase):
         self.addCleanup(self.trace.close)
         self.index = RepoIndex(str(self.root), {'a.js': SourceFile('a.js')}, ['a.js'])
         self.validator = Mock(spec=Validator)
+        self.validator.compiled_files.return_value = {"a.ts"}
         self.validator.test.return_value = TestResult(True, raw='tests passed')
         self.llm = Mock(model='test-model', provider='fake')
         self.llm.complete.return_value = AgentResponse('module.exports = 2;', usage=Usage(10, 5, 1))
@@ -141,6 +147,7 @@ class RepairTests(unittest.TestCase):
         return [json.loads(line) for line in (self.root/'trace.jsonl').read_text().splitlines()]
 
     def task_run(self, results):
+        (self.root/'a.ts').unlink(missing_ok=True)
         (self.root/'a.js').write_text('module.exports = 1;')
         self.validator.compile.side_effect = results
         self.orch._rollback = Mock(side_effect=lambda out, snapshot: out)
@@ -160,12 +167,64 @@ class RepairTests(unittest.TestCase):
                     self.assertEqual(self.llm.complete.call_count, 1 if initial else 2)
                     self.orch._rollback.assert_called_once()
 
+    def test_runtime_failure_drives_repair_and_revalidation(self):
+        self.validator.module_shape.side_effect = [
+            {"keys": {"parse": "function"}}, {"keys": {}}, {"keys": {"parse": "function"}}]
+        self.validator.test.side_effect = [TestResult(False, messages=["parse is not a function"]), TestResult(True)]
+        outcome = self.task_run([compilation(), compilation()])
+        self.assertEqual(outcome.status, 'accepted')
+        self.assertFalse(outcome.first_pass_clean)
+        prompt = self.llm.complete.call_args.args[0]
+        self.assertIn("parse is not a function", prompt)
+        self.assertIn("EXPORTS", prompt)
+        self.assertEqual(self.validator.test.call_count, 2)
+
+    def test_exhausted_runtime_repair_rejects_compiler_clean_file(self):
+        self.validator.test.return_value = TestResult(False, raw="invalid public API")
+        outcome = self.task_run([compilation()] * 3)
+        self.assertEqual(outcome.status, "rejected")
+        self.assertEqual(outcome.repair_iterations, 2)
+        self.orch._rollback.assert_called_once()
+
     def test_task_ignores_diagnostics_attributed_to_other_files(self):
         outcome = self.task_run([compilation(error('other/a.ts'))])
         self.assertEqual(outcome.status, 'accepted')
         self.assertTrue(outcome.first_pass_clean)
         self.assertEqual(outcome.repair_iterations, 0)
         self.assertEqual(self.llm.complete.call_count, 1)
+
+    def test_task_repairs_reuse_selected_context_only_when_enabled(self):
+        neighbor = 'module.exports = "dependency";'
+        (self.root/'dep.js').write_text(neighbor)
+        self.index.files['a.js'].imports = ['dep.js']
+        self.index.files['dep.js'] = SourceFile('dep.js')
+        diagnostic = error()
+        base_prompt = build_repair_prompt('a.ts', self.llm.complete.return_value.code, [diagnostic])
+
+        for strategy, enabled in [('C0', False), ('C0', True), ('C1', False), ('C1', True)]:
+            with self.subTest(strategy=strategy, enabled=enabled):
+                self.orch.context = build_context(strategy)
+                self.orch.repair_context = enabled
+                self.llm.reset_mock()
+                with patch.object(self.orch.context, 'select', wraps=self.orch.context.select) as select:
+                    outcome = self.task_run([compilation(diagnostic)] * 2 + [compilation()])
+                self.assertEqual(outcome.status, 'accepted')
+                select.assert_called_once()
+                initial, *repairs = [call.args[0] for call in self.llm.complete.call_args_list]
+                self.assertEqual(neighbor in initial, strategy == 'C1')
+                self.assertEqual(len(repairs), 2)
+                for repair in repairs:
+                    if strategy == 'C1' and enabled:
+                        self.assertTrue(repair.endswith(base_prompt))
+                        self.assertIn(neighbor, repair)
+                    else:
+                        self.assertEqual(repair, base_prompt)
+
+    def test_fake_repair_echoes_only_target_with_fenced_neighbor(self):
+        current = "const value = 1;"
+        context = "/* Docs\n```js\nexample\n```\n*/"
+        prompt = build_repair_prompt_with_context('a.ts', current, [error()], context)
+        self.assertEqual(LLMClient(provider='fake').complete(prompt).code, current)
 
     def test_task_default_limit_two_and_first_pass_metric(self):
         outcome = self.task_run([compilation(error())] * 3)
@@ -191,7 +250,7 @@ class RepairTests(unittest.TestCase):
             AgentResponse('module.exports = 2;', usage=Usage(10, 5, 1)))
         self.validator.test.side_effect = lambda: (sequence.append('tests') or TestResult(True, raw='ok'))
         result = self.final_run([compilation(error()), compilation()])
-        self.assertEqual(sequence, ['repair', 'tests'])
+        self.assertEqual(sequence, ['repair', 'tests', 'tests'])
         self.assertEqual((self.root/'a.ts').read_text(), 'module.exports = 2;\n')
         summary = result.summary()
         self.assertTrue(summary['migration_success'])
@@ -309,13 +368,17 @@ class RepairTests(unittest.TestCase):
         result = RunResult(config={}, outcomes=[FileOutcome('a.js', 'accepted')],
                            final_compile_ok=True, tests_ok=False)
         with patch('sys.argv', ['run.py', '--config', str(cfg), '--provider', 'fake',
+                               '--repair-context', 'on',
                                '--runs-dir', str(self.root/'runs')]), \
              patch('run.prepare_working_copy'), patch('run.analyze', return_value=self.index), \
              patch('run.Validator', return_value=self.validator), patch('run.Orchestrator') as orch:
             orch.return_value.run.return_value = result
             self.assertEqual(run.main(), 1)
             self.assertEqual(orch.call_args.kwargs['max_repairs'], 2)
-        saved = json.loads(next((self.root/'runs').rglob('result.json')).read_text())
+            self.assertTrue(orch.call_args.kwargs['repair_context'])
+        saved_path = next((self.root/'runs').rglob('result.json'))
+        self.assertTrue(saved_path.parent.name.endswith('__repair-context-on'))
+        saved = json.loads(saved_path.read_text())
         self.assertFalse(saved['summary']['migration_success'])
         self.assertIsInstance(saved['files'][0]['usage'], dict)
 
