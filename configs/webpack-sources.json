@@ -1,0 +1,8 @@
+{
+  "repo": "webpack-sources",
+  "path": "../webpack-sources",
+  "source_dirs": ["lib"],
+  "extra_files": [],
+  "test_command": "node --require tsx/cjs --require ./test/helpers/validate-mappings.js --test --test-reporter=junit 'test/*.js'",
+  "exclude": []
+}

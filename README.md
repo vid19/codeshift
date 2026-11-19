@@ -2,12 +2,10 @@
 
 CodeShift migrates Node.js JavaScript repositories to TypeScript and records the
 process for controlled experiments. The baseline is **M0 + C0 + R1, Planner OFF**:
-no persistent memory, current-file context, and compiler-feedback repair.
+no persistent memory, current-file context, and validation-feedback repair.
 
-The core loop has been verified with a real Anthropic migration of `braces` under
-strict compilation: 7/7 files accepted, 5 task repair attempts, final compilation
-passing, and all 894 original tests passing. This is one repository/run, not a
-claim that migration always succeeds. Phase 1 reliability and metrics work remains.
+The runner validates each migration candidate with the compiler and the original
+test suite. It records per-file outcomes, repair calls, and test regressions.
 
 ## Set up CodeShift
 
@@ -49,7 +47,7 @@ Install dependencies in the **original target checkout**, not in `runs/.../work`
 (
   cd ../braces-master
   npm install
-  npm install --save-dev typescript tsx @types/node
+  npm install --save-dev --save-exact typescript@7.0.2 tsx@4.23.15 @types/node@24.19.2
   ./node_modules/.bin/tsc --version
   ./node_modules/.bin/tsx --version
   NODE_OPTIONS="--import tsx" npx mocha -r ./test/mocha-initialization.js
@@ -72,7 +70,7 @@ Migration edits are made in the working copy; installing dependencies above does
 modify the original checkout's package files. Keep test and dependency setup
 consistent across experiments.
 
-`configs/braces.json` defaults to `~/repos/braces`. Pass `--repo-path` to override
+`configs/braces.json` defaults to `../braces-master`. Pass `--repo-path` to override
 it, as in the examples below. Relative paths are resolved from your shell's
 current directory, not from the config file's directory.
 
@@ -127,8 +125,7 @@ means the model responded; compiler and behavioral results determine migration
 success.
 
 Use a **new `--seed-label` for each run**. It is an artifact label, not a model
-random seed. Reusing the same run directory replaces its working copy and result
-files, while `trace.jsonl` is appended, mixing traces from multiple executions.
+random seed. The runner requires a fresh output directory for each execution.
 
 ## Optional LLM Planner
 
@@ -166,19 +163,23 @@ dynamic replanning or multi-file task execution.
 
 ## Validation and repair behavior
 
-1. Run the original tests before migration. A failure currently emits a warning
-   and does not stop the run; check `pre_migration_tests_ok` before interpreting
+1. Run the original tests before migration. A failure emits a warning and marks the
+   final verdict unsuccessful. Check `pre_migration_tests_ok` before interpreting
    behavioral preservation.
-2. Migrate each file and compile with `tsc --noEmit -p tsconfig.codeshift.json`.
-   Task acceptance and task repair use diagnostics attributed to that file only.
-3. With R1, attempt up to **2 task repairs** by default. Unresolved tasks are
-   rolled back along with their memory snapshot; later tasks still run.
-4. Compile the repository after all tasks. With R1, final repair can target only
-   accepted `.ts` files directly named by diagnostics, up to **2 attempts per file**.
-   Keep a patch only when total diagnostics decrease without introducing new
-   file/code/message diagnostics; otherwise restore the previous source.
-5. Run the full behavioral suite after compilation and final repair. Test failure
-   makes the migration unsuccessful and does not trigger LLM repair.
+2. For each candidate and per-file repair, compile with the generated project
+   settings and run the original test suite. The validator checks the target and
+   its direct TypeScript consumers. Temporary type imports check named types used
+   by JSDoc callers, with failures attributed to the module defining the type.
+3. When a CommonJS source module can be loaded, compare its runtime kind and
+   enumerable export names and types before and after migration. The trace records
+   the baseline probe and each validation outcome. Literal relative imports in
+   eligible callers are updated with the target rename in the same checkpoint.
+4. R1 sends compiler, export, and test failures to the migration model. The
+   default budget is two per-file repairs.
+   Rejected tasks roll back source, caller edits, and memory.
+5. Compile and test the full repository after the tasks. Final compiler repairs
+   have two attempts per accepted file. Retaining a candidate requires fewer
+   diagnostics, no new diagnostic signatures, and passing behavioral validation.
 
 Compiler configuration failures, unexpected exits, and timeouts are distinguished
 from file diagnostics. Task-level compiler infrastructure failures abort the run;
@@ -190,8 +191,10 @@ settings include `allowJs: true`, `checkJs: false`, `noEmit: true`, and
 | Flag | Effect |
 | --- | --- |
 | `--repair R0` | No task or final repair calls. Initial migrations still use the selected provider. |
+| `--repair-context on\|off` | Default `off`. With `on`, per-file repairs reuse the related code selected for the initial migration prompt. C0 supplies no related code. Final repair uses its original prompt. |
 | `--max-repairs N` | Task repair limit, default 2; does not change the fixed final repair limit. |
-| `--checkpoint-every N` | Runs intermediate tests every N processed files; default 0 means final tests only, in addition to the pre-migration suite. |
+| `--checkpoint-every N` | Additional checkpoint tests every N processed files, default 0. Per-candidate and final validation still run. |
+| `--max-output-tokens N` | Optional ceiling for migration and repair responses. By default the runner queries the model limit and streams the response. The effective value is recorded in `run_start`. |
 | `--context-budget N` | Context selection budget, default 16000; current C1 uses a character-based token estimate. |
 | `--runs-dir PATH` | Artifact root, default `runs`. |
 
@@ -203,7 +206,8 @@ errors can still exit separately or produce a traceback without a complete resul
 ## Artifacts and diagnostics
 
 Normal runs write to `runs/<repo>__<M>-<C>-<R>__<seed>/`. Planner ON adds
-`__planner-on`; planning-only adds `__planner-only`.
+`__planner-on`; planning-only adds `__planner-only`. Repair context ON adds
+`__repair-context-on` and the setting is recorded in the run summary.
 
 | Artifact | Contents |
 | --- | --- |
@@ -220,9 +224,52 @@ because rejected files are restored as JavaScript.
 `repair_iterations` counts task repairs only. `final_repair_iterations`,
 `final_repaired_files`, and `final_repair_usage` describe the separate final stage.
 Top-level LLM/token totals include task and final repairs; Planner usage is recorded
-separately under `planner`. Full experiment metrics are not yet implemented:
-unsafe-typing counts, cost estimates, repeated-failure/decision-consistency analysis,
-and a report aggregator remain pending.
+separately under `planner`.
+
+### Matched strategy trials
+
+Use the same pipeline commit, target checkout, dependency versions, model,
+strict mode, two per-file repairs, and Planner OFF for each comparison. Run
+two trials per configuration with distinct `--seed-label` values. Change the
+strategy being measured and keep the other run settings fixed.
+
+Start with the baseline command above and choose the repository's config.
+The prepared targets use these upstream commits and source scopes.
+
+| Config | Upstream commit | Eligible files | Original tests passing |
+| --- | --- | ---: | ---: |
+| `braces.json` | `e53730e6f935498326c72d768889ac194eedc0e0` | 7 | 894 |
+| `webpack-sources.json` | `42cee8e4cdc8893875ebad19580f25500c5ba527` | 27 | 89,991 |
+| `regexp-tree.json` | `ae3e1b2f82157437506983de680cf496e6c9e6be` | 45 | 404 |
+
+Each checkout has a package lock and uses Node 24.11.1, npm 11.6.2,
+TypeScript 7.0.2, tsx 4.23.15 and @types/node 24.19.2. Use the freshly
+prepared M0-C0-R1 run on the shared pipeline as the comparison baseline.
+
+Webpack runs its native Node test suite with the upstream mappings validation
+hook. Regexp-tree uses Jest with its original test files. Link the absent build directory to the current source with `ln -s src dist`
+in a fresh regexp-tree checkout. The original package entry, analyzer and tests
+then resolve the same source files throughout the migration. The transformer loads migrated TypeScript inside Jest's VM.
+The generated parser is included in the 45 eligible files. Its large output
+may reach the model's generation limit.
+
+The trace saves the system prompt, migration and repair requests and responses,
+model stop reasons, and token usage per call. Per-file repair receives the
+current TypeScript and validation feedback. The repair-context flag controls
+whether the prompt includes the source context selected for the file.
+
+The result summary includes the run flags, source and runner commits, checkout
+status, installed tool versions, lockfile hash, total elapsed time, and estimated
+API cost. Cost uses standard synchronous Haiku 5.5 prices per request, including
+its long-prompt tier. Other paid models produce a null estimate. The braces
+config uses Mocha JSON, webpack-sources uses Node JUnit, and regexp-tree uses
+Jest JSON. These reports retain individual test identities before and after migration.
+Other output formats still report suite status.
+
+`type_quality` counts syntax in the final accepted files, including explicit
+`any`, suppression directives, assertions, double assertions, and non-null
+assertions. Assertion counts identify code to review for safety. The summary
+also records whether the generated compiler config changed during the run.
 
 ## Troubleshooting
 
@@ -264,27 +311,18 @@ migration quality on additional repositories.
 
 | File | Responsibility |
 | --- | --- |
-| `codeshift/analyzer.py` | File discovery, regex-based import/symbol extraction, deterministic order. |
+| `codeshift/analyzer.py` | File discovery, dependency and symbol extraction, and deterministic order. |
+| `codeshift/imports.py` | Updates eligible literal imports when a file migrates. |
 | `codeshift/planner.py` | Optional Planner and common task/plan dataclasses. |
 | `codeshift/llm.py` | Shared Anthropic/fake client, Migration Agent prompts and response parsing. |
 | `codeshift/strategies.py` | Pluggable Memory and Context interfaces and implementations. |
 | `codeshift/validator.py` | Compilation and behavioral test execution. |
 | `codeshift/orchestrator.py` | Migration loop, repair stages, checkpoints, and rollback. |
 | `codeshift/trace.py` | JSONL event logging. |
+| `codeshift/reporting.py` | Provenance, test comparisons, migration coverage, and type-quality counts. |
 | `run.py`, `configs/` | CLI, artifact serialization, and repository setup. |
 
-M0/C0/R0/R1 are available; M2 and C1 are initial implementations for extension and
-verification. M1, M3, and C2 are stubs. The CLI accepts R2, but genuine root-cause
-repair is **not implemented**: it currently uses basic task repair and has no R1
-final repair stage. Do not report it as an implemented experimental strategy.
-
-Strategy owners should preserve the M0/C0/R1 Planner-OFF baseline and existing
-interfaces. Memory snapshots must be restored with task rollback; accepted files
-must supply consistent decisions/context to later tasks. Git command return-code
-checks and broader memory/context integration verification remain pending.
-
-Further shared work includes LLM response/error reliability, type-quality metrics,
-reproducibility metadata, and reporting. Additional strategy development and
-verification on other repositories can proceed alongside it. `runs/` is gitignored;
-share selected summaries and diagnostic excerpts rather than committing working
-copies. A metrics/report generator has not yet been added.
+The shared baseline uses M0, C0, and R1. The branch also retains the existing
+C1, R0, and initial M2 implementations. The CLI rejects M1, M3, C2, and R2
+before migration. `runs/` is gitignored. Share selected summaries and diagnostic
+excerpts from the run artifacts.

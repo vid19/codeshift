@@ -14,6 +14,10 @@ import os
 import posixpath
 import re
 import subprocess
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
 # lib/parse.ts(12,5): error TS2345: Argument of type ...
@@ -26,8 +30,9 @@ TSCONFIG_NAME = "tsconfig.codeshift.json"
 
 def normalize_path(path: str, root: str | None = None) -> str:
     path = posixpath.normpath(path.replace("\\", "/"))
-    if root and posixpath.isabs(path):
-        path = posixpath.relpath(path, os.path.abspath(root).replace("\\", "/"))
+    if root and (posixpath.isabs(path) or path.startswith("../")):
+        base = os.path.realpath(root)
+        path = os.path.relpath(os.path.realpath(os.path.join(base, path)), base).replace(os.sep, "/")
     return path
 
 
@@ -79,6 +84,9 @@ class TestResult:
     failed: list[str] = field(default_factory=list)
     raw: str = ""
     output_truncated: bool = False
+    identified: bool = False
+    pending: list[str] = field(default_factory=list)
+    messages: list[str] = field(default_factory=list)
 
 
 class Validator:
@@ -92,10 +100,11 @@ class Validator:
         self.test_command = test_command
         self.strict = strict
         self.timeout = timeout
+        self.type_exports = {}
         self.tsc = self._resolve_tsc()
         self._write_tsconfig()
 
-    def _resolve_tsc(self) -> str:
+    def _resolve_tsc(self) -> list[str]:
         """Find a TypeScript compiler, or fail with a useful message.
 
         Never fall back to a bare `npx tsc`: with no local typescript, npx
@@ -105,11 +114,12 @@ class Validator:
         """
         local = os.path.join(self.root, "node_modules", ".bin", "tsc")
         if os.path.exists(local):
-            return local
-        probe = subprocess.run("npx --no-install tsc --version", cwd=self.root,
-                               shell=True, capture_output=True, text=True, timeout=60)
+            return [local]
+        command = ["npx", "--no-install", "tsc"]
+        probe = subprocess.run([*command, "--version"], cwd=self.root,
+                               capture_output=True, text=True, timeout=60)
         if probe.returncode == 0 and "Version" in (probe.stdout or ""):
-            return "npx --no-install tsc"
+            return command
         raise SystemExit(
             "TypeScript is not installed in the target repository.\n"
             f"    cd {self.root}\n"
@@ -131,6 +141,7 @@ class Validator:
                 "checkJs": False,
                 "strict": self.strict,
                 "noEmit": True,
+                "allowImportingTsExtensions": True,
                 "target": "ES2022",
                 # TypeScript 7 removed moduleResolution "node" (node10).
                 # node16 is the supported setting for a CommonJS package.
@@ -147,12 +158,58 @@ class Validator:
             },
             "include": [f"{d}/**/*" for d in self.source_dirs]
                        + [os.path.splitext(f)[0] + ".*" for f in self.extra_files],
-            "exclude": ["node_modules", "test", "tests", "__tests__"],
+            "exclude": ["node_modules", "test", "tests", "**/__tests__/**"],
         }
         with open(os.path.join(self.root, TSCONFIG_NAME), "w") as fh:
             json.dump(cfg, fh, indent=2)
 
     # -- tier 1: types -----------------------------------------------------
+
+    def compiled_files(self) -> set[str] | None:
+        try:
+            proc = subprocess.run([*self.tsc, "--listFilesOnly", "-p", TSCONFIG_NAME],
+                                  cwd=self.root, capture_output=True, text=True, timeout=self.timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode:
+            return None
+        return {normalize_path(line.strip(), self.root) for line in proc.stdout.splitlines()}
+
+    def module_shape(self, file: str):
+        path = Path(self.root, file)
+        try:
+            cmd = ["node", "--require", "tsx/cjs", str(Path(__file__).with_name("module-shape.cjs")), str(path)]
+            proc = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, timeout=30,
+                                  env={k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"})
+            for line in reversed(proc.stdout.splitlines()):
+                if proc.returncode == 0 and line.startswith("CODESHIFT_EXPORTS "):
+                    return json.loads(line.split(" ", 1)[1])
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            pass
+        return None
+
+    @contextmanager
+    def validation_project(self):
+        # TypeScript skips JSDoc checks in unmigrated callers under checkJs=false.
+        # Temporary TS consumers check those public types on the defining module.
+        modules = {f: names for f, names in self.type_exports.items() if Path(self.root, f).is_file()}
+        if not modules:
+            yield TSCONFIG_NAME, {}, ""
+            return
+        with tempfile.TemporaryDirectory(prefix=".codeshift-types-", dir=self.root) as temp:
+            probe = Path(temp, "exports.ts")
+            lines = []
+            owners = {}
+            for file, names in modules.items():
+                spec = os.path.relpath(Path(self.root, file), temp).replace(os.sep, "/")
+                for name in names:
+                    line = len(lines) + 1
+                    lines.append(f'import type {{ {name} as Checked{line} }} from {json.dumps(spec)};')
+                    owners[line] = file
+            probe.write_text("\n".join(lines))
+            config = Path(temp, "tsconfig.json")
+            config.write_text(json.dumps({"extends": str(Path(self.root, TSCONFIG_NAME)), "files": [str(probe)]}))
+            yield str(config), owners, normalize_path(str(probe), self.root)
 
     def compile(self) -> CompileResult:
         # A rollback runs `git clean`, which removes this untracked file. If it
@@ -163,11 +220,9 @@ class Validator:
             self._write_tsconfig()
 
         try:
-            proc = subprocess.run(
-                f"{self.tsc} --noEmit -p {TSCONFIG_NAME}",
-                cwd=self.root, shell=True, capture_output=True, text=True,
-                timeout=self.timeout,
-            )
+            with self.validation_project() as (project, owners, probe):
+                proc = subprocess.run([*self.tsc, "--noEmit", "-p", project],
+                                      cwd=self.root, capture_output=True, text=True, timeout=self.timeout)
         except subprocess.TimeoutExpired as exc:
             stdout, stderr = _output_text(exc.stdout), _output_text(exc.stderr)
             return CompileResult(False, raw=stdout + stderr, stdout=stdout, stderr=stderr,
@@ -183,8 +238,12 @@ class Validator:
             line = line.strip()
             m = _TSC_LINE.match(line)
             if m:
+                file = normalize_path(m.group("file").strip(), self.root)
+                line_no = int(m.group("line"))
+                if file == probe and line_no in owners:
+                    file, line_no = owners[line_no], 1
                 errors.append(TypeError_(
-                    file=normalize_path(m.group("file").strip(), self.root), line=int(m.group("line")),
+                    file=file, line=line_no,
                     col=int(m.group("col")), code=m.group("code"),
                     message=m.group("msg").strip(),
                 ))
@@ -204,7 +263,8 @@ class Validator:
     def test(self) -> TestResult:
         """Run the suite. NODE_OPTIONS carries the tsx loader so that a repo
         containing both .js and .ts files still resolves imports."""
-        env = dict(os.environ)
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+        env["CODESHIFT_CONFIGS"] = str(Path(__file__).resolve().parents[1] / "configs")
         existing = env.get("NODE_OPTIONS", "")
         if "tsx" not in existing:
             env["NODE_OPTIONS"] = (existing + " --import tsx").strip()
@@ -219,4 +279,59 @@ class Validator:
             return TestResult(ok=False, raw=raw, output_truncated=truncated)
         out = (proc.stdout or "") + (proc.stderr or "")
         raw, truncated = _limited_output(out)
-        return TestResult(ok=proc.returncode == 0, raw=raw, output_truncated=truncated)
+        result = TestResult(ok=proc.returncode == 0, raw=raw, output_truncated=truncated)
+        if (proc.stdout or "").lstrip().startswith("<?xml"):
+            try:
+                report = ET.fromstring(proc.stdout)
+            except ET.ParseError:
+                return result
+            if report.tag != "testsuites":
+                return result
+            def collect(suite, parents):
+                for child in suite:
+                    name = child.get("name", "")
+                    if child.tag == "testsuite":
+                        collect(child, [*parents, name])
+                    elif child.tag == "testcase":
+                        title = " > ".join([*parents, name])
+                        if child.find("failure") is not None or child.find("error") is not None:
+                            result.failed.append(title)
+                            failure = next(e for e in child if e.tag in ("failure", "error"))
+                            if len(result.messages) < 5:
+                                result.messages.append((failure.get("message") or failure.text or title)[:1500])
+                        elif child.find("skipped") is not None:
+                            result.pending.append(title)
+                        else:
+                            result.passed.append(title)
+            collect(report, [])
+            result.identified = True
+            return result
+        try:
+            report = json.loads(proc.stdout or "")
+            if "testResults" in report:
+                for suite in report["testResults"]:
+                    if suite.get("message") and len(result.messages) < 5:
+                        result.messages.append(suite["message"][:1500])
+                    file = os.path.relpath(suite["name"], self.root)
+                    for case in suite["assertionResults"]:
+                        title = f'{file} > {case["fullName"]}'
+                        if case["status"] == "failed":
+                            result.failed.append(title)
+                        elif case["status"] == "passed":
+                            result.passed.append(title)
+                        else:
+                            result.pending.append(title)
+                result.identified = True
+                return result
+            for key in ("passes", "failures", "pending"):
+                if not isinstance(report[key], list):
+                    return result
+            passed, failed, pending = ([item["fullTitle"] for item in report[key]]
+                                       for key in ("passes", "failures", "pending"))
+        except (ValueError, TypeError, KeyError):
+            return result
+        result.messages = [str(i.get("err", {}).get("message", i["fullTitle"]))[:1500]
+                           for i in report["failures"][:5]]
+        result.passed, result.failed, result.pending = passed, failed, pending
+        result.identified = True
+        return result
