@@ -14,7 +14,7 @@ is running:
     Context.select(file, index, budget) -> str
 
 PHASE 1 uses M0 + C0 (both return nothing). M2 and C1 are included so the slot
-design is demonstrably working; M1, M3 and C2 are stubs for Phase 2.
+design is demonstrably working; C2 is implemented; M1 and M3 are stubs for Phase 2.
 """
 from __future__ import annotations
 
@@ -211,15 +211,119 @@ class C1_DirectDependencies(Context):
 
 
 class C2_SymbolSlice(Context):
-    """PHASE 2 STUB. Only the declarations of symbols this file actually uses,
-    plus call sites of its exports, packed by priority.
+    """Only what this file touches across file boundaries, packed by priority:
 
-    Should beat C1 on tokens-per-success if the hypothesis holds.
+      1. declarations of the symbols it imports from local modules, with
+         function bodies elided (signatures + JSDoc + types);
+      2. type declarations those snippets reference, from the same modules;
+      3. lines in other local modules that use this file's exports.
+
+    A module whose usage can't be narrowed to specific symbols falls back to
+    its whole export surface, still with bodies elided. Items that don't fit
+    the budget are dropped whole and recorded in `last_selection()["skipped"]`.
+
+    Hypothesis: beats C1 on tokens-per-success, because it carries the same
+    cross-file type information in a fraction of the characters.
     """
     name = "C2"
 
-    def __init__(self) -> None:
-        raise NotImplementedError("C2 is Phase 2 work")
+    def select(self, rel_path: str, index, budget_tokens: int) -> str:
+        from . import slicing   # tree-sitter import kept off the C0/C1 path
+
+        budget_chars = budget_tokens * 4          # same estimate as C1
+        items: list[tuple[int, str, str, str]] = []   # (priority, file, label, text)
+        symbols: dict[str, list[str]] = {}
+        fallbacks: list[str] = []
+
+        text = _read(index.abs_path(rel_path)) or ""
+        binds = slicing.bindings(rel_path, text, index)
+        for dep in index.get(rel_path).imports:
+            if dep not in binds:
+                binds[dep] = slicing.Binding(dep)     # e.g. side-effect import
+        for dep, bind in binds.items():
+            dep_path, shown = _current_path(index, dep)
+            dep_text = _read(dep_path)
+            if dep_text is None:
+                continue
+            surf = slicing.surface(dep_text)
+            wanted = set(bind.names)
+            if bind.whole:
+                members, direct = slicing.used_members(text, bind.whole)
+                wanted |= members
+                if direct:
+                    wanted.add(slicing.DEFAULT)
+            snippets, missing = [], []
+            for sym in sorted(wanted, key=lambda x: (x != slicing.DEFAULT, x)):
+                snip = slicing.snippet_for(surf, sym)
+                if snip is None and sym != slicing.DEFAULT and surf.default_name:
+                    # `module.exports = fn` with `fn.helper = ...`: show the default
+                    snip = slicing.snippet_for(surf, slicing.DEFAULT)
+                (snippets if snip else missing).append(snip or sym)
+            snippets = list(dict.fromkeys(snippets))
+            if not snippets or missing:
+                whole = slicing.whole_surface(surf)
+                if whole:
+                    snippets = [whole]
+                    fallbacks.append(shown)
+            if not snippets:
+                continue
+            symbols[shown] = sorted(wanted) if wanted else ["*"]
+            items.append((1, shown, "symbols used by this file", "\n".join(snippets)))
+            types = [t for t in slicing.referenced_types(snippets, surf)
+                     if surf.types[t] not in "\n".join(snippets)]
+            if types:
+                items.append((2, shown, "types referenced above",
+                              "\n".join(surf.types[t] for t in types)))
+
+        for importer in index.get(rel_path).importers:
+            if importer == rel_path:
+                continue
+            imp_path, shown = _current_path(index, importer)
+            imp_text = _read(imp_path)
+            if imp_text is None:
+                continue
+            bind = slicing.bindings(importer, imp_text, index).get(rel_path)
+            if bind is None:
+                continue
+            names = set(bind.local_names) | set(bind.whole)
+            sites = slicing.call_sites(imp_text, names)
+            if sites:
+                items.append((3, shown, "uses of this file's exports",
+                              "\n".join(f"L{n}: {line}" for n, line in sites)))
+
+        used, chosen, files, skipped = 0, [], [], []
+        for prio, shown, label, body in sorted(items, key=lambda i: i[0]):
+            block = f"--- {shown}: {label} ---\n{body}"
+            if used + len(block) > budget_chars:
+                skipped.append({"file": shown, "reason": "budget", "kind": label,
+                                "chars": len(block)})
+                continue
+            chosen.append(block)
+            used += len(block)
+            if shown not in files:
+                files.append(shown)
+
+        self._last = {"files": files, "chars": used, "budget_chars": budget_chars,
+                      "skipped": skipped, "symbols": symbols, "fallbacks": fallbacks}
+        if not chosen:
+            return ""
+        return ("Cross-file symbols for reference only (function bodies elided as "
+                "`{ … }`). Do not modify these files.\n\n" + "\n\n".join(chosen))
+
+
+def _current_path(index, rel: str) -> tuple[str, str]:
+    """A module's current file (the .ts if already migrated) and its display path."""
+    path = index.abs_path(rel)
+    ts = os.path.splitext(path)[0] + ".ts"
+    path = ts if os.path.exists(ts) else path
+    return path, os.path.relpath(path, index.root).replace(os.sep, "/")
+
+
+def _read(path: str) -> str | None:
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8", errors="ignore") as fh:
+        return fh.read()
 
 
 # --------------------------------------------------------------------------
