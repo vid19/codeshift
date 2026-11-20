@@ -17,6 +17,7 @@ shows less than the file needs to see.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 
 from tree_sitter import Language, Node, Parser
@@ -34,7 +35,10 @@ _FUNCTION_LIKE = {"function_declaration", "function_expression", "arrow_function
 _TYPE_DECLS = {"interface_declaration", "type_alias_declaration",
                "enum_declaration", "class_declaration", "abstract_class_declaration"}
 _MAX_CALL_SITES = 8            # per importer
-_MAX_CALL_SITE_CHARS = 160
+_MAX_CALL_SITE_CHARS = 160     # per line
+_MAX_CALL_SITE_LINES = 10      # per call site: the enclosing statement, capped
+# `import("./x").Name` in TS type positions and in JSDoc (`@typedef {import(...)...}`)
+_IMPORT_TYPE = re.compile(r"""import\(\s*['"](\.[^'"]+)['"]\s*\)\.([A-Za-z_$][\w$]*)""")
 
 
 # --------------------------------------------------------------------------
@@ -121,6 +125,8 @@ class Surface:
     declarations: dict[str, str] = field(default_factory=dict)  # name -> snippet
     types: dict[str, str] = field(default_factory=dict)         # type name -> snippet
     default_name: str | None = None   # `module.exports = foo` -> "foo"
+    form: str = ""                    # how the module exports: "export =", "module.exports", ...
+    object_keys: list[str] = field(default_factory=list)  # `module.exports = { a, b }` keys
 
 
 def _decl_name(node: Node) -> list[str]:
@@ -154,17 +160,22 @@ def surface(text: str) -> Surface:
         if stmt.type == "export_statement":
             inner = stmt.child_by_field_name("declaration")
             if inner is not None:                      # export function/const/...
+                s.form = s.form or "ES named exports"
                 for name in _decl_name(inner):
                     s.exports[name] = doc + elide(stmt, data)
                 decl = inner
             elif any(c.type == "=" for c in stmt.children):   # export = X
                 value = stmt.named_children[-1] if stmt.named_children else None
                 s.exports[DEFAULT] = doc + elide(stmt, data)
+                s.form = "export ="
                 if value is not None and value.type == "identifier":
                     s.default_name = _txt(value)
+                elif value is not None and value.type == "object":
+                    s.object_keys = _object_keys(value)
                 continue
             elif any(c.type == "default" for c in stmt.children):
                 s.exports[DEFAULT] = doc + elide(stmt, data)
+                s.form = s.form or "ES exports"
                 continue
         if decl.type in _TYPE_DECLS:
             for name in _decl_name(decl):
@@ -185,11 +196,16 @@ def surface(text: str) -> Surface:
             continue
         value = expr.child_by_field_name("right")
         s.exports[target] = doc + elide(stmt, data)
+        if target == DEFAULT:
+            s.form = "module.exports ="
+        elif not s.form:
+            s.form = "exports.<name> ="
         if target == DEFAULT and value is not None:
             if value.type == "identifier":
                 s.default_name = _txt(value)
             elif value.type == "object":
                 # module.exports = { a, b: ..., c() {} } -> each key is a symbol
+                s.object_keys = _object_keys(value)
                 for prop in value.named_children:
                     key = prop.child_by_field_name("key") or prop.child_by_field_name("name")
                     if prop.type == "shorthand_property_identifier":
@@ -197,6 +213,32 @@ def surface(text: str) -> Surface:
                     elif key is not None:
                         s.exports.setdefault(_txt(key), elide(prop, data))
     return s
+
+
+def _object_keys(obj: Node) -> list[str]:
+    keys = []
+    for prop in obj.named_children:
+        if prop.type == "shorthand_property_identifier":
+            keys.append(_txt(prop))
+        else:
+            key = prop.child_by_field_name("key") or prop.child_by_field_name("name")
+            if key is not None:
+                keys.append(_txt(key))
+    return keys
+
+
+def shape_line(s: Surface, is_ts: bool) -> str:
+    """One comment line saying how a module exports, so a slice of single
+    members doesn't hide the container (e.g. `module.exports = { a, b }`)."""
+    ts_cjs = is_ts and s.form.startswith(("module.exports", "exports."))
+    if not s.object_keys and not ts_cjs:
+        return ""            # the snippets themselves already show the form
+    line = (f"// exports: {s.form} {{ {', '.join(s.object_keys)} }}" if s.object_keys
+            else f"// exports: {s.form} …")
+    if ts_cjs:
+        line += ("\n// note: this .ts file assigns module.exports/exports, so TypeScript "
+                 "sees no typed exports when it is imported (`import`/`typeof import`).")
+    return line
 
 
 def snippet_for(s: Surface, symbol: str) -> str | None:
@@ -344,8 +386,9 @@ def used_members(text: str, whole_names: list[str]) -> tuple[set[str], bool]:
             continue
         if parent.type == "variable_declarator" and parent.child_by_field_name("name") == n:
             continue                                        # the binding itself
-        if parent.type == "import_require_clause":
-            continue
+        if parent.type in ("import_require_clause", "nested_type_identifier",
+                           "nested_identifier"):
+            continue                                        # type-level use: see type_members
         if parent.type == "member_expression" and parent.child_by_field_name("object") == n:
             prop = parent.child_by_field_name("property")
             if prop is not None:
@@ -355,14 +398,64 @@ def used_members(text: str, whole_names: list[str]) -> tuple[set[str], bool]:
     return members, direct
 
 
+def type_members(text: str, rel_path: str, target: str, index,
+                 whole_names: list[str]) -> set[str]:
+    """Type names `rel_path` reads from module `target`: `import("./t").Name`
+    (TS or JSDoc) and `binding.Name` in type positions."""
+    out: set[str] = set()
+    for m in _IMPORT_TYPE.finditer(text):
+        if _resolve_spec(rel_path, m.group(1), index) == target:
+            out.add(m.group(2))
+    if whole_names:
+        root, _ = parse(text)
+        for n in _walk(root):
+            if n.type != "nested_type_identifier":
+                continue
+            kids = n.named_children           # (module, name); field names vary by grammar
+            if len(kids) == 2 and kids[1].type == "type_identifier" \
+                    and _txt(kids[0]) in whole_names:
+                out.add(_txt(kids[1]))
+    return out
+
+
+@dataclass
+class Expected:
+    """What one importer needs module `target` to export."""
+    values: set[str] = field(default_factory=set)
+    types: set[str] = field(default_factory=set)
+    direct: bool = False                 # the module value itself is called/used
+
+
+def expected_exports(importer: str, text: str, target: str, index) -> Expected:
+    bind = bindings(importer, text, index).get(target)
+    whole = bind.whole if bind is not None else []
+    e = Expected(types=type_members(text, importer, target, index, whole))
+    if bind is None:
+        return e
+    e.values = {n for n in bind.names if n != DEFAULT}
+    e.direct = DEFAULT in bind.names
+    if whole:
+        members, direct = used_members(text, whole)
+        e.values |= members
+        e.direct = e.direct or direct
+    e.values -= e.types
+    return e
+
+
+_STATEMENT_STOP = ("statement", "declaration", "pair", "method_definition",
+                   "public_field_definition")
+
+
 def call_sites(text: str, local_names: set[str]) -> list[tuple[int, str]]:
-    """(line number, line text) for each line that uses one of `local_names`,
-    excluding the import itself."""
+    """(first line number, text) for each statement that uses one of
+    `local_names`, excluding the import itself. Multi-line calls are kept
+    whole up to _MAX_CALL_SITE_LINES, so their arguments are visible."""
     if not local_names:
         return []
     root, _ = parse(text)
     lines = text.splitlines()
     hits: dict[int, str] = {}
+    covered: set[int] = set()
     for n in _walk(root):
         if n.type not in ("identifier", "shorthand_property_identifier") \
                 or _txt(n) not in local_names:
@@ -378,10 +471,36 @@ def call_sites(text: str, local_names: set[str]) -> list[tuple[int, str]]:
                                                   "pair_pattern", "object_pattern"):
             continue
         row = n.start_point[0]
-        line = lines[row].strip() if row < len(lines) else ""
-        if "require(" in line or line.startswith("import "):
+        if row in covered:
             continue
-        if len(line) > _MAX_CALL_SITE_CHARS:
-            line = line[:_MAX_CALL_SITE_CHARS] + " …"
-        hits.setdefault(row + 1, line)
+        first = lines[row].strip() if row < len(lines) else ""
+        if "require(" in first or first.startswith("import "):
+            continue
+        stmt = n
+        while stmt.parent is not None and stmt.parent.type != "program" \
+                and not stmt.type.endswith(_STATEMENT_STOP):
+            stmt = stmt.parent
+        start = stmt.start_point[0] if stmt.start_point[0] == row else row
+        end = min(stmt.end_point[0], start + _MAX_CALL_SITE_LINES - 1)
+        if stmt.type in ("if_statement", "for_statement", "while_statement",
+                         "for_in_statement", "switch_statement", "class_declaration",
+                         "function_declaration", "method_definition", "pair"):
+            end = row                       # don't pull in a whole block body
+        chunk = []
+        for r in range(row, end + 1):
+            line = lines[r].rstrip() if r < len(lines) else ""
+            if len(line.strip()) > _MAX_CALL_SITE_CHARS:
+                line = line[:_MAX_CALL_SITE_CHARS] + " …"
+            chunk.append(line)
+            covered.add(r)
+        if end > row and stmt.end_point[0] > end:
+            chunk.append("  …")
+        hits.setdefault(row + 1, _dedent(chunk))
     return sorted(hits.items())[:_MAX_CALL_SITES]
+
+
+def _dedent(chunk: list[str]) -> str:
+    if len(chunk) == 1:
+        return chunk[0].strip()
+    pad = min((len(l) - len(l.lstrip()) for l in chunk if l.strip()), default=0)
+    return "\n".join(l[pad:] for l in chunk)

@@ -268,13 +268,21 @@ class C2_SymbolSlice(Context):
             if not snippets:
                 continue
             symbols[shown] = sorted(wanted) if wanted else ["*"]
-            items.append((1, shown, "symbols used by this file", "\n".join(snippets)))
+            shape = slicing.shape_line(surf, shown.endswith(".ts"))
+            body = "\n".join(([shape] if shape else []) + snippets)
+            items.append((1, shown, "symbols used by this file", body))
             types = [t for t in slicing.referenced_types(snippets, surf)
                      if surf.types[t] not in "\n".join(snippets)]
             if types:
                 items.append((2, shown, "types referenced above",
                               "\n".join(surf.types[t] for t in types)))
 
+        # What other files need this module to export (values and types), from
+        # every importer, including JSDoc-only `import("./this").T` users.
+        own_path, own_shown = _current_path(index, rel_path)
+        need_values: dict[str, list[str]] = {}
+        need_types: dict[str, list[str]] = {}
+        direct_users: list[str] = []
         for importer in index.get(rel_path).importers:
             if importer == rel_path:
                 continue
@@ -282,6 +290,13 @@ class C2_SymbolSlice(Context):
             imp_text = _read(imp_path)
             if imp_text is None:
                 continue
+            exp = slicing.expected_exports(importer, imp_text, rel_path, index)
+            for v in exp.values:
+                need_values.setdefault(v, []).append(shown)
+            for t in exp.types:
+                need_types.setdefault(t, []).append(shown)
+            if exp.direct:
+                direct_users.append(shown)
             bind = slicing.bindings(importer, imp_text, index).get(rel_path)
             if bind is None:
                 continue
@@ -290,6 +305,10 @@ class C2_SymbolSlice(Context):
             if sites:
                 items.append((3, shown, "uses of this file's exports",
                               "\n".join(f"L{n}: {line}" for n, line in sites)))
+        contract = _contract(need_values, need_types, direct_users)
+        if contract:
+            items.append((0, own_shown, "exports other files expect from this file",
+                           contract))
 
         used, chosen, files, skipped = 0, [], [], []
         for prio, shown, label, body in sorted(items, key=lambda i: i[0]):
@@ -304,11 +323,35 @@ class C2_SymbolSlice(Context):
                 files.append(shown)
 
         self._last = {"files": files, "chars": used, "budget_chars": budget_chars,
-                      "skipped": skipped, "symbols": symbols, "fallbacks": fallbacks}
+                      "skipped": skipped, "symbols": symbols, "fallbacks": fallbacks,
+                      "expected": {"values": sorted(need_values),
+                                   "types": sorted(need_types),
+                                   "direct": sorted(direct_users)}}
         if not chosen:
             return ""
         return ("Cross-file symbols for reference only (function bodies elided as "
                 "`{ … }`). Do not modify these files.\n\n" + "\n\n".join(chosen))
+
+
+def _contract(values: dict[str, list[str]], types: dict[str, list[str]],
+              direct: list[str]) -> str:
+    def users(files: list[str]) -> str:
+        files = sorted(set(files))
+        more = f", +{len(files) - 3} more" if len(files) > 3 else ""
+        return ", ".join(files[:3]) + more
+
+    def group(d: dict[str, list[str]]) -> list[str]:
+        by_users: dict[str, list[str]] = {}
+        for name, files in d.items():
+            by_users.setdefault(users(files), []).append(name)
+        return [f"{', '.join(sorted(n))}  (used by {u})" for u, n in sorted(by_users.items())]
+
+    lines = []
+    if direct:
+        lines.append(f"the module value itself (called or passed around): {users(direct)}")
+    lines += [f"value: {l}" for l in group(values)]
+    lines += [f"type: {l}" for l in group(types)]
+    return "\n".join(lines)
 
 
 def _current_path(index, rel: str) -> tuple[str, str]:

@@ -111,7 +111,9 @@ def test_c2_only_used_symbols_with_bodies_elided(tmp_path):
     assert sel["symbols"]["lib/constants.js"] == ["MAX"]
     assert "exports.isInteger = num => { … }" in text
     assert "unused" not in text and "Number.isInteger" not in text
-    assert "MAX: 100" in text and "BIG_TABLE" not in text
+    assert "MAX: 100" in text and "[1, 2, 3]" not in text
+    # the container shape is shown even though only one member is sliced
+    assert "// exports: module.exports = { MAX, MIN, BIG_TABLE }" in text
     assert sel["fallbacks"] == []
 
 
@@ -155,19 +157,75 @@ def test_c2_budget_priority_drops_call_sites_first(tmp_path):
     index = _repo(tmp_path, BASIC)
     ctx = build_context("C2")
     full = ctx.select("lib/core.js", index, 16000)
-    sym_chars = sum(len(b) for b in full.split("\n\n")[1:] if "symbols used" in b)
+    keep = ("symbols used", "exports other files expect")
+    sym_chars = sum(len(b) for b in full.split("\n\n")[1:] if any(k in b for k in keep))
     ctx.select("lib/core.js", index, budget_tokens=(sym_chars + 4) // 4)
     sel = ctx.last_selection()
     assert sel["chars"] <= sel["budget_chars"]
     assert [s["kind"] for s in sel["skipped"]] == ["uses of this file's exports"]
-    assert "index.js" not in sel["files"]
+    assert "--- lib/core.js: exports other files expect from this file ---" in \
+        ctx.select("lib/core.js", index, budget_tokens=(sym_chars + 4) // 4)
 
 
 def test_c2_much_smaller_than_c1(tmp_path):
-    index = _repo(tmp_path, BASIC)
+    body = "".join(f"  const v{i} = num * {i};\n" for i in range(40))
+    big = {**BASIC, "lib/utils.js": UTILS.replace(
+        "  return Number.isInteger(num);\n", body + "  return Number.isInteger(num);\n")}
+    index = _repo(tmp_path, big)
     c1, c2 = build_context("C1"), build_context("C2")
     assert len(c2.select("lib/core.js", index, 16000)) < \
-        len(c1.select("lib/core.js", index, 16000))
+        len(c1.select("lib/core.js", index, 16000)) / 2
+
+
+STREAM = {
+    "lib/stream.js": ("/** @typedef {(a: number) => void} OnChunk */\n"
+                      "module.exports = (src, onChunk) => { onChunk(1); return { line: 1 }; };\n"),
+    "lib/concat.js": ('/** @typedef {import("./stream").OnChunk} OnChunk */\n'
+                      "const stream = require('./stream');\n"
+                      "module.exports = (s) => {\n"
+                      "  const { line } = stream(\n"
+                      "    s,\n"
+                      "    (a) => a + 1\n"
+                      "  );\n"
+                      "  return line;\n"
+                      "};\n"),
+    "lib/raw.js": '/** @typedef {import("./stream").OnChunk} OnChunk */\nmodule.exports = 1;\n',
+    "lib/agg.js": "const s = require('./stream');\nexports.f = () => s.helper();\n",
+    # agg.js already migrated: C2 reads the .ts
+    "lib/agg.ts": ("import s = require('./stream');\n"
+                   "export type T = s.Options;\n"
+                   "export const f = () => s.helper();\n"),
+    "index.js": "module.exports = require('./lib/concat');\n",
+}
+
+
+def test_c2_contract_lists_values_and_types_other_files_need(tmp_path):
+    index = _repo(tmp_path, STREAM)
+    ctx = build_context("C2")
+    text = ctx.select("lib/stream.js", index, 16000)
+    exp = ctx.last_selection()["expected"]
+    # JSDoc-only importers (no require) still count
+    assert exp["types"] == ["OnChunk", "Options"]
+    assert exp["values"] == ["helper"]
+    assert exp["direct"] == ["lib/concat.js"]
+    block = text.split("exports other files expect from this file ---\n")[1].split("\n\n")[0]
+    assert "type: OnChunk  (used by lib/concat.js, lib/raw.js)" in block
+    assert "type: Options  (used by lib/agg.ts)" in block
+    assert "value: helper  (used by lib/agg.ts)" in block
+
+
+def test_call_sites_keep_multiline_calls_whole():
+    text = STREAM["lib/concat.js"]
+    sites = slicing.call_sites(text, {"stream"})
+    assert sites == [(4, "const { line } = stream(\n  s,\n  (a) => a + 1\n);")]
+
+
+def test_shape_note_for_ts_file_still_assigning_module_exports():
+    surf = slicing.surface("class R {}\nmodule.exports = { transform(a: string): R { return new R(); }, R };\n")
+    line = slicing.shape_line(surf, is_ts=True)
+    assert line.startswith("// exports: module.exports = { transform, R }")
+    assert "sees no typed exports" in line
+    assert slicing.shape_line(slicing.surface("exports.a = 1;\n"), is_ts=False) == ""
 
 
 def test_c2_empty_for_isolated_file(tmp_path):
