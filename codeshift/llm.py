@@ -1,7 +1,7 @@
 """Migration Agent: prompt construction, the model call, and response parsing.
 
 One of only two LLM components in the system (the other is the Migration
-Planner, which Phase 1 replaces with the analyzer's topological order).
+Planner in planner.py).
 
 Providers:
   anthropic  real calls, needs ANTHROPIC_API_KEY
@@ -56,10 +56,16 @@ class Usage:
     output_tokens: int = 0
     calls: int = 0
 
+    estimated_usd: float | None = 0.0
+
     def add(self, other: "Usage") -> None:
         self.input_tokens += other.input_tokens
         self.output_tokens += other.output_tokens
         self.calls += other.calls
+        if self.estimated_usd is None or other.estimated_usd is None:
+            self.estimated_usd = None
+        else:
+            self.estimated_usd += other.estimated_usd
 
 
 @dataclass
@@ -68,6 +74,8 @@ class AgentResponse:
     decisions: list[dict] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     raw: str = ""
+    stop_reason: str | None = None
+    model: str | None = None
 
 
 SYSTEM_PROMPT = """You migrate JavaScript to TypeScript.
@@ -80,7 +88,12 @@ Rules:
 4. Do not add `@ts-ignore`, `@ts-expect-error` or `@ts-nocheck`.
 5. Keep the module system as it is. If the file uses `require`/`module.exports`,
    keep CommonJS; do not convert it to ESM.
-6. Return the complete file. Never abbreviate with comments like "... unchanged ...".
+6. Keep CommonJS public keys, callability and constructor behavior under tsx. For
+   callable CommonJS exports with public types, use a merged namespace and
+   TypeScript export assignment when appropriate. Preserve externally used JSDoc
+   typedefs as importable types. A type-only ESM export mixed with assignments
+   to exports can change the runtime namespace under the loader.
+7. Return the complete file. Never abbreviate with comments like "... unchanged ...".
 
 Respond with exactly two fenced blocks and nothing else:
 
@@ -92,8 +105,8 @@ Respond with exactly two fenced blocks and nothing else:
 ```
 
 List in `decisions` every exported or otherwise cross-file symbol you assigned
-a type to. This record is what later files are shown so the repository stays
-internally consistent."""
+a type to. On repairs, return the full decision list for the corrected file.
+When prior module records are supplied, match each decision to its source module."""
 
 
 def build_migration_prompt(rel_path: str, source: str, context: str, memory: str) -> str:
@@ -114,8 +127,8 @@ def build_migration_prompt(rel_path: str, source: str, context: str, memory: str
 def build_repair_prompt(rel_path: str, current: str, errors: list) -> str:
     listed = "\n".join(f"- {e.short()}" for e in errors[:40])
     return (
-        f"Your migration of `{rel_path}` does not compile under `tsc --strict`.\n\n"
-        f"## Compiler errors\n\n{listed}\n\n"
+        f"Your migration of `{rel_path}` failed migration validation.\n\n"
+        f"## Validation feedback\n\n{listed}\n\n"
         f"## Current content of {rel_path}\n\n```typescript\n{current}\n```\n\n"
         "Fix the errors. Give a precise type rather than widening to `any`, and do "
         "not add suppression comments. Return the complete corrected file in the "
@@ -123,10 +136,18 @@ def build_repair_prompt(rel_path: str, current: str, errors: list) -> str:
     )
 
 
+def build_repair_prompt_with_context(rel_path: str, current: str, errors: list,
+                                     context: str) -> str:
+    prompt = build_repair_prompt(rel_path, current, errors)
+    if context:
+        return "## Related code\n\n" + context + "\n\n" + prompt
+    return prompt
+
+
 class LLMClient:
     def __init__(self, provider: str = "anthropic",
                  model: str = "claude-haiku-5-5",
-                 temperature: float | None = None, max_tokens: int = 16000):
+                 temperature: float | None = None, max_tokens: int | None = None):
         self.provider = provider
         self.model = model
         self.temperature = temperature
@@ -144,38 +165,61 @@ class LLMClient:
             if not os.environ.get("ANTHROPIC_API_KEY"):
                 raise SystemExit("ANTHROPIC_API_KEY is not set.")
             self._client = anthropic.Anthropic()
+            if self.max_tokens is None:
+                self.max_tokens = self._client.models.retrieve(model).max_tokens
+                if not self.max_tokens:
+                    raise ValueError(f"Missing output limit for {model}; set --max-output-tokens.")
 
-    def complete(self, user_prompt: str) -> AgentResponse:
+    def complete(self, user_prompt: str, system_prompt: str | None = None) -> AgentResponse:
         if self.provider == "fake":
             return self._fake(user_prompt)
-        return self._anthropic(user_prompt)
+        return self._anthropic(user_prompt, system_prompt)
 
     # -- providers ---------------------------------------------------------
 
-    def _anthropic(self, user_prompt: str) -> AgentResponse:
+    def _anthropic(self, user_prompt: str, system_prompt: str | None = None) -> AgentResponse:
         kwargs = {
             "model": self.model,
             "max_tokens": self.max_tokens,
-            "system": SYSTEM_PROMPT,
+            "system": SYSTEM_PROMPT if system_prompt is None else system_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
         }
         if self.temperature is not None:
             kwargs["temperature"] = self.temperature
-        msg = self._client.messages.create(**kwargs)
+        with self._client.messages.stream(**kwargs) as stream:
+            msg = stream.get_final_message()
         text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
         usage = Usage(input_tokens=msg.usage.input_tokens,
                       output_tokens=msg.usage.output_tokens, calls=1)
-        return _parse(text, usage)
+        # Standard synchronous, uncached Anthropic pricing on 2026-11-18.
+        # https://platform.claude.com/docs/en/models/haiku-5-5/overview
+        if self.model == "claude-haiku-5-5":
+            multiplier = 5 if usage.input_tokens > 100_000 else 1
+            usage.estimated_usd = multiplier * (0.10 * usage.input_tokens + 0.50 * usage.output_tokens) / 1_000_000
+        else:
+            usage.estimated_usd = None
+        response = _parse(text, usage)
+        response.model = getattr(msg, "model", None)
+        response.stop_reason = getattr(msg, "stop_reason", None)
+        if response.stop_reason == "max_tokens":
+            response.code = ""
+            response.decisions = []
+        return response
 
     def _fake(self, user_prompt: str) -> AgentResponse:
         """Echo the source back unchanged, so the pipeline runs with no API key.
 
-        The prompt's last fenced block is the file to migrate, and it is
-        extracted with the same fence-aware logic used on real responses.
+        Migration and repair prompts place the target section after any
+        related code. A neighbor can contain fenced examples of its own.
         """
-        marker = "## The file to migrate"
-        tail = user_prompt[user_prompt.rfind(marker):] if marker in user_prompt else user_prompt
-        code, _ = extract_blocks(tail)
+        sections = list(re.finditer(
+            r"^## (?:The file to migrate: |Current content of )[^\n]+\n\n```(?:javascript|typescript)\n",
+            user_prompt, re.M))
+        if sections:
+            body = user_prompt[sections[-1].end():]
+            code, _, _ = body.rpartition("\n```")
+        else:
+            code, _ = extract_blocks(user_prompt)
         usage = Usage(input_tokens=len(user_prompt) // 4,
                       output_tokens=len(code) // 4, calls=1)
         return AgentResponse(code=code, decisions=[], usage=usage, raw="<fake>")
@@ -186,7 +230,12 @@ def _parse(text: str, usage: Usage) -> AgentResponse:
     decisions: list[dict] = []
     if json_text.strip():
         try:
-            decisions = json.loads(json_text).get("decisions", [])
+            payload = json.loads(json_text)
+            rows = payload.get("decisions") if isinstance(payload, dict) else None
+            if isinstance(rows, list):
+                decisions = [row for row in rows if isinstance(row, dict)
+                             and isinstance(row.get("symbol"), str)
+                             and isinstance(row.get("type"), str)]
         except json.JSONDecodeError:
             pass          # a malformed decisions block must not fail the migration
     return AgentResponse(code=code, decisions=decisions, usage=usage, raw=text)

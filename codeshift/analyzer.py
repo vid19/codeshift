@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 # require('./x'), require("../x"), import ... from './x', import('./x')
 _REL_IMPORT = re.compile(
-    r"""(?:require\s*\(\s*|from\s+|import\s*\(\s*)['"](\.[^'"]+)['"]"""
+    r"""(?:require(?:\.resolve)?\s*\(\s*|from\s+|import\s*(?:\(\s*)?)['"](\.[^'"]+)['"]"""
 )
 
 # Rough symbol extraction. Good enough for Phase 1 logging and for the
@@ -45,6 +45,7 @@ class SourceFile:
     exports: list[str] = field(default_factory=list)
     declarations: list[str] = field(default_factory=list)
     loc: int = 0
+    required_types: list[str] = field(default_factory=list)
 
 
 class RepoIndex:
@@ -65,13 +66,15 @@ class RepoIndex:
         return os.path.join(self.root, rel_path)
 
 
-def _resolve(importer_rel: str, spec: str, known: set[str]) -> str | None:
+def _resolve(importer_rel: str, spec: str, known: set[str], root: str) -> str | None:
     """Resolve a relative import specifier to a known source file.
 
     Handles the usual Node resolution: exact match, implicit extension,
     and directory/index.
     """
     base = os.path.normpath(os.path.join(os.path.dirname(importer_rel), spec))
+    # A package entry can point at a build directory linked to the current source.
+    base = os.path.relpath(os.path.realpath(os.path.join(root, base)), os.path.realpath(root))
     candidates = [base]
     candidates += [base + ext for ext in SOURCE_EXTS]
     candidates += [os.path.join(base, "index" + ext) for ext in SOURCE_EXTS]
@@ -130,20 +133,27 @@ def analyze(root: str, source_dirs: list[str], extra_files: list[str] | None = N
     known = set(rel_paths)
     files: dict[str, SourceFile] = {}
 
+    type_consumers = {}
     for rel in rel_paths:
         with open(os.path.join(root, rel), encoding="utf-8", errors="ignore") as fh:
             text = fh.read()
         sf = SourceFile(rel_path=rel, loc=text.count("\n") + 1)
         for spec in _REL_IMPORT.findall(text):
-            target = _resolve(rel, spec, known)
+            target = _resolve(rel, spec, known, root)
             if target and target != rel:
                 sf.imports.append(target)
+        for comment in re.findall(r"/\*\*.*?\*/", text, re.S):
+            for spec, symbol in re.findall(r"""import\(\s*['"](\.[^'"]+)['"]\s*\)\.([A-Za-z_$][\w$]*)""", comment):
+                dep = _resolve(rel, spec, known, root)
+                if dep:
+                    type_consumers.setdefault(dep, set()).add(symbol)
         sf.imports = sorted(set(sf.imports))
         sf.exports = sorted({g for m in _EXPORTS.findall(text) for g in m if g})
         sf.declarations = sorted({g for m in _DECLS.findall(text) for g in m if g})
         files[rel] = sf
 
     for rel, sf in files.items():
+        sf.required_types = sorted(type_consumers.get(rel, ()))
         for dep in sf.imports:
             files[dep].importers.append(rel)
     for sf in files.values():

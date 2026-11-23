@@ -1,8 +1,8 @@
 {
   "repo": "braces",
-  "path": "~/repos/braces",
+  "path": "../braces-master",
   "source_dirs": ["lib"],
   "extra_files": ["index.js"],
-  "test_command": "npx mocha -r ./test/mocha-initialization.js",
+  "test_command": "npx mocha -r ./test/mocha-initialization.js --reporter json",
   "exclude": []
 }

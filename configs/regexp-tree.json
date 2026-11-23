@@ -1,0 +1,8 @@
+{
+  "repo": "regexp-tree",
+  "path": "../regexp-tree",
+  "source_dirs": ["src"],
+  "extra_files": ["index.js"],
+  "test_command": "node ./node_modules/jest-cli/bin/jest.js --runInBand --no-watchman --json --config \"$CODESHIFT_CONFIGS/regexp-tree.jest.cjs\"",
+  "exclude": ["(^|/)__tests__/"]
+}
