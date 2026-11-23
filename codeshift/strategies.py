@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
 
 
 # --------------------------------------------------------------------------
@@ -35,8 +34,11 @@ class Memory:
     def recall(self, rel_path: str, index) -> str:
         return ""
 
-    def record(self, rel_path: str, decisions: list[dict]) -> None:
-        pass
+    def record(self, rel_path: str, decisions: list[dict], *, constraints=(), resolved_errors=()) -> dict | None:
+        return None
+
+    def recalled_records(self) -> list[dict]:
+        return []
 
     def checkpoint(self) -> bytes:
         return b"{}"
@@ -54,56 +56,47 @@ class M0_NoMemory(Memory):
 
 
 class M2_TypeRegistry(Memory):
-    """Structured memory: a registry keyed by symbol.
-
-    Stores, for every symbol the agent has typed, the type it chose and why.
-    When migrating a file, replays the entries for symbols that file imports
-    or exports, so later files agree with earlier decisions.
-
-    PHASE 2 OWNER: this is the main M-variant. Tune what gets replayed here.
-    """
+    """Accepted type decisions and migration facts, scoped by migrated module."""
     name = "M2"
 
     def __init__(self) -> None:
-        self.registry: dict[str, dict] = {}   # symbol -> {type, file, rationale}
+        self.registry = {}
+        self.last_recall = []
 
     def recall(self, rel_path: str, index) -> str:
-        sf = index.get(rel_path)
-        wanted: set[str] = set()
-        for dep in sf.imports:
-            wanted |= set(index.get(dep).exports) | set(index.get(dep).declarations)
-        wanted |= set(sf.exports)
-
-        hits = [(s, e) for s, e in sorted(self.registry.items()) if s in wanted]
-        if not hits:
+        self.last_recall = []
+        for dep in index.get(rel_path).imports:
+            path = os.path.splitext(dep)[0] + ".ts"
+            record = self.registry.get(path)
+            if record and (record["decisions"] or record["constraints"] or record["resolved_errors"]):
+                self.last_recall.append(record)
+        if not self.last_recall:
             return ""
-        lines = ["Type decisions already made elsewhere in this repository.",
-                 "Reuse these exactly; do not invent a second shape for the same symbol.", ""]
-        for sym, entry in hits:
-            lines.append(f"- `{sym}` (from {entry['file']}): {entry['type']}")
-            if entry.get("rationale"):
-                lines.append(f"    reason: {entry['rationale']}")
-        return "\n".join(lines)
+        return ("Accepted migration records for directly imported modules. "
+                "Use the source module to disambiguate symbols.\n"
+                + json.dumps(self.last_recall, ensure_ascii=False, indent=2))
 
-    def record(self, rel_path: str, decisions: list[dict]) -> None:
-        for d in decisions:
-            sym = d.get("symbol")
-            if not sym:
-                continue
-            self.registry[sym] = {
-                "type": d.get("type", ""),
-                "rationale": d.get("rationale", ""),
-                "file": rel_path,
-            }
+    def recalled_records(self) -> list[dict]:
+        return self.last_recall
+
+    def record(self, rel_path: str, decisions: list[dict], *, constraints=(), resolved_errors=()) -> dict:
+        self.registry[rel_path] = {
+            "file": rel_path,
+            "decisions": decisions,
+            "constraints": list(constraints),
+            "resolved_errors": list(resolved_errors),
+        }
+        return self.registry[rel_path]
 
     def checkpoint(self) -> bytes:
         return json.dumps(self.registry).encode()
 
     def restore(self, snapshot: bytes) -> None:
-        self.registry = json.loads(snapshot.decode() or "{}")
+        self.registry = json.loads(snapshot)
+        self.last_recall = []
 
     def stats(self) -> dict:
-        return {"symbols": len(self.registry)}
+        return {"symbols": sum(len(module["decisions"]) for module in self.registry.values())}
 
 
 class M1_Summary(Memory):
