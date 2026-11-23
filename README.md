@@ -318,11 +318,14 @@ migration quality on additional repositories.
 | `codeshift/strategies.py` | Pluggable Memory and Context interfaces and implementations. |
 | `codeshift/validator.py` | Compilation and behavioral test execution. |
 | `codeshift/orchestrator.py` | Migration loop, repair stages, checkpoints, and rollback. |
+| `codeshift/slicing.py` | tree-sitter symbol slicing used by C2 (imported symbols, referenced types, call sites). |
 | `codeshift/trace.py` | JSONL event logging. |
 | `codeshift/reporting.py` | Provenance, test comparisons, migration coverage, and type-quality counts. |
 | `run.py`, `configs/` | CLI, artifact serialization, and repository setup. |
 
 The shared baseline uses M0, C0, and R1. The branch also retains the existing
-C1, R0, and initial M2 implementations. The CLI rejects M1, M3, C2, and R2
-before migration. `runs/` is gitignored. Share selected summaries and diagnostic
+C1, R0, and initial M2 implementations, and C2 (symbol slice: signatures of the
+imported symbols with bodies elided, the types they reference, and call sites of
+this file's exports, packed in that priority order). The CLI rejects M1, M3, and
+R2 before migration. `runs/` is gitignored. Share selected summaries and diagnostic
 excerpts from the run artifacts.

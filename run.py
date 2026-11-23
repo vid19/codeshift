@@ -59,7 +59,7 @@ def main() -> int:
         p.error("--max-output-tokens must be positive")
     started = time.monotonic()
     if not args.planner_only:
-        unsupported = {"M1", "M3", "C2", "R2"}.intersection((args.memory, args.context, args.repair))
+        unsupported = {"M1", "M3", "R2"}.intersection((args.memory, args.context, args.repair))
         if unsupported:
             p.error("Unimplemented strategies: " + ", ".join(sorted(unsupported)))
 
