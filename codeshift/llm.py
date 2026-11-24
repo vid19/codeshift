@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
+import time
 from dataclasses import dataclass, field
 
 _JSON_BLOCK = re.compile(r"```json\s*\n(.*?)```", re.S)
@@ -55,6 +57,7 @@ class Usage:
     input_tokens: int = 0
     output_tokens: int = 0
     calls: int = 0
+    retries: int = 0   # calls re-sent after a transient network/server error
 
     estimated_usd: float | None = 0.0
 
@@ -62,6 +65,7 @@ class Usage:
         self.input_tokens += other.input_tokens
         self.output_tokens += other.output_tokens
         self.calls += other.calls
+        self.retries += other.retries
         if self.estimated_usd is None or other.estimated_usd is None:
             self.estimated_usd = None
         else:
@@ -76,6 +80,36 @@ class AgentResponse:
     raw: str = ""
     stop_reason: str | None = None
     model: str | None = None
+    retry_errors: list[str] = field(default_factory=list)   # one entry per retried attempt
+
+
+# Transient failures are retried by re-sending the whole streaming call. The
+# SDK's own max_retries only covers errors before the stream starts; a dropped
+# connection mid-stream surfaces as a raw httpx error, and an `error` event in
+# the stream (e.g. overloaded_error) as an APIStatusError with HTTP status 200.
+RETRY_ATTEMPTS = 4                  # the first try + 3 retries
+RETRY_BASE_SECONDS = 2.0
+RETRY_MAX_SECONDS = 30.0
+_RETRYABLE_ERROR_TYPES = {"overloaded_error", "api_error", "rate_limit_error"}
+
+
+def _is_transient(exc: BaseException) -> bool:
+    import anthropic
+    import httpx
+    if isinstance(exc, (httpx.TransportError, anthropic.APIConnectionError)):
+        return True          # ReadTimeout, ReadError, RemoteProtocolError, ConnectError, ...
+    if isinstance(exc, anthropic.APIStatusError):
+        if exc.status_code == 429 or exc.status_code >= 500:
+            return True
+        body = exc.body if isinstance(exc.body, dict) else {}
+        err = body.get("error") if isinstance(body.get("error"), dict) else body
+        return err.get("type") in _RETRYABLE_ERROR_TYPES
+    return False
+
+
+def _backoff(attempt: int) -> float:
+    """Seconds to wait before retry number `attempt` (1-based): 2, 4, 8 … + jitter."""
+    return min(RETRY_BASE_SECONDS * 2 ** (attempt - 1), RETRY_MAX_SECONDS) + random.uniform(0, 1)
 
 
 SYSTEM_PROMPT = """You migrate JavaScript to TypeScript.
@@ -186,11 +220,21 @@ class LLMClient:
         }
         if self.temperature is not None:
             kwargs["temperature"] = self.temperature
-        with self._client.messages.stream(**kwargs) as stream:
-            msg = stream.get_final_message()
+        retry_errors: list[str] = []
+        for attempt in range(RETRY_ATTEMPTS):
+            try:
+                with self._client.messages.stream(**kwargs) as stream:
+                    msg = stream.get_final_message()
+                break
+            except Exception as exc:
+                if attempt == RETRY_ATTEMPTS - 1 or not _is_transient(exc):
+                    raise
+                retry_errors.append(type(exc).__name__)
+                time.sleep(_backoff(attempt + 1))
         text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
         usage = Usage(input_tokens=msg.usage.input_tokens,
-                      output_tokens=msg.usage.output_tokens, calls=1)
+                      output_tokens=msg.usage.output_tokens, calls=1,
+                      retries=len(retry_errors))
         # Standard synchronous, uncached Anthropic pricing on 2026-11-18.
         # https://platform.claude.com/docs/en/models/haiku-5-5/overview
         if self.model == "claude-haiku-5-5":
@@ -201,6 +245,7 @@ class LLMClient:
         response = _parse(text, usage)
         response.model = getattr(msg, "model", None)
         response.stop_reason = getattr(msg, "stop_reason", None)
+        response.retry_errors = retry_errors
         if response.stop_reason == "max_tokens":
             response.code = ""
             response.decisions = []
