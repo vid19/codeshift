@@ -258,6 +258,8 @@ class Orchestrator:
         except Exception as exc:
             self.trace.log("model_error", **fields, error_type=type(exc).__name__)
             raise
+        for i, err in enumerate(response.retry_errors, 1):
+            self.trace.log("model_retry", **fields, retry=i, error_type=err)
         self.trace.log("model_response", **fields, raw=response.raw, usage=asdict(response.usage),
                        stop_reason=response.stop_reason, response_model=response.model)
         return response
