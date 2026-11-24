@@ -40,7 +40,9 @@ MODULE_CONVENTION = (
     "TypeScript sees no typed exports from runtime assignments. A function or class: "
     "`export = fn;` with a merged `namespace fn { ... }` for attached properties and public types. "
     "An object of keys: `const api = { ... }; namespace api { /* types only */ } export = api;`. "
-    "require() must return the same keys and kinds as before.")
+    "require() must return the same keys and kinds as before. This rule is about exports only: "
+    "leave `const { a, b } = require('./x')` imports as they are. `import x = require('./x')` "
+    "binds the whole module and cannot destructure; `import { a } = require(...)` is invalid.")
 from .validator import Validator, TestResult, TypeError_, normalize_path
 
 
