@@ -151,6 +151,35 @@ def _export_target(left: Node) -> str | None:
     return None
 
 
+_EXPORT_OBJECTS = {"exports", "module.exports"}
+
+
+def runtime_exports(text: str) -> list[tuple[int, str]]:
+    """Runtime CommonJS export writes anywhere in the file, as (line, snippet).
+
+    `module.exports = …`, `exports.x = …`, `exports["x"] = …`, and
+    `Object.defineProperty/assign(exports, …)`. TypeScript derives no typed
+    exports from these, so a `.ts` importer of the file sees nothing.
+    """
+    root, _ = parse(text)
+    found = []
+    for n in _walk(root):
+        if n.type in ("assignment_expression", "augmented_assignment_expression"):
+            left = n.child_by_field_name("left")
+            hit = left is not None and (
+                _export_target(left) is not None
+                or (left.type == "subscript_expression"
+                    and _txt(left.child_by_field_name("object")) in _EXPORT_OBJECTS))
+            if hit:
+                found.append((n.start_point[0] + 1, _txt(left)))
+        elif n.type == "call_expression":
+            fn, args = n.child_by_field_name("function"), n.child_by_field_name("arguments")
+            if (_txt(fn) in ("Object.defineProperty", "Object.assign") and args is not None
+                    and args.named_children and _txt(args.named_children[0]) in _EXPORT_OBJECTS):
+                found.append((n.start_point[0] + 1, f"{_txt(fn)}({_txt(args.named_children[0])}, …)"))
+    return found
+
+
 def surface(text: str) -> Surface:
     root, data = parse(text)
     s = Surface()
