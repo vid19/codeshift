@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field
 from .imports import update_callers
 from .llm import (SYSTEM_PROMPT, AgentResponse, LLMClient, Usage, build_migration_prompt,
                   build_repair_prompt, build_repair_prompt_with_context)
-from .slicing import runtime_exports
+from .slicing import es_exports, runtime_exports
 from .strategies import Context, Memory
 from .planner import MigrationPlan, plan_migration
 from .reporting import completion, test_comparison
@@ -281,8 +281,9 @@ class Orchestrator:
                               or "Compilation failed without diagnostics"))
 
     def _final_repair(self, current, result: RunResult):
-        eligible = {os.path.splitext(o.rel_path)[0] + ".ts" for o in result.outcomes
-                    if o.status == "accepted"}
+        sources = {os.path.splitext(o.rel_path)[0] + ".ts": o.rel_path for o in result.outcomes
+                   if o.status == "accepted"}
+        eligible = set(sources)
         attempts: dict[str, int] = {}
         while not current.ok:
             targets = sorted({normalize_path(e.file, self.work) for e in current.errors}
@@ -304,6 +305,8 @@ class Orchestrator:
                 self.trace.log("final_repair_start", file=target, attempt=attempts[target],
                                before=before)
                 prompt = build_repair_prompt(target, original.decode("utf-8"), errors)
+                if self._convention_applies(sources[target]):
+                    prompt = "## Migration constraints\n" + json.dumps([MODULE_CONVENTION]) + "\n\n" + prompt
                 fix = self._model_call(prompt, "final_repair", target, attempts[target])
                 result.final_repair_usage.add(fix.usage)
                 result.usage.add(fix.usage)
@@ -325,6 +328,10 @@ class Orchestrator:
                 if improved:
                     improved = not self._behavior_errors(target, self.export_shapes.get(target),
                                                          "final_repair", attempts[target])
+                if improved:
+                    # A final-repair patch must not bring back runtime CommonJS exports.
+                    improved = not self._convention_errors(target, sources[target], attempts[target],
+                                                           "final_repair")
                 if improved:
                     current = trial
                     if target not in result.final_repaired_files:
@@ -373,20 +380,25 @@ class Orchestrator:
     def _convention_applies(self, rel_path):
         return self.module_convention and bool(self.index.get(rel_path).importers)
 
-    def _convention_errors(self, ts_rel, rel_path, iteration):
+    def _convention_errors(self, ts_rel, rel_path, iteration, stage="task"):
         if not self._convention_applies(rel_path):
             return []
         try:
             with open(os.path.join(self.work, ts_rel)) as fh:
-                writes = runtime_exports(fh.read())
+                text = fh.read()
         except OSError:
             return []
-        self.trace.log("module_convention", file=ts_rel, iteration=iteration,
-                       violations=[f"{line}: {what}" for line, what in writes])
-        return [TypeError_(ts_rel, line, 1, "CONVENTION",
-                           f"`{what}` is a runtime CommonJS export; importers get no types from it. "
-                           "Use a single `export =` (merge a namespace for keys and types).")
-                for line, what in writes]
+        writes, declared = runtime_exports(text), es_exports(text)
+        self.trace.log("module_convention", stage=stage, file=ts_rel, iteration=iteration,
+                       violations=[f"{line}: {what}" for line, what in writes + declared])
+        return ([TypeError_(ts_rel, line, 1, "CONVENTION",
+                            f"`{what}` is a runtime CommonJS export; importers get no types from it. "
+                            "Use a single `export =` (merge a namespace for keys and types).")
+                 for line, what in writes]
+                + [TypeError_(ts_rel, line, 1, "CONVENTION",
+                              f"`{what}` is an ES export; under tsx it changes what require() returns. "
+                              "Use a single `export =` and put public types in a merged namespace.")
+                   for line, what in declared])
 
     def _migrate_one(self, rel_path: str, position: int) -> FileOutcome:
         out = FileOutcome(rel_path=rel_path, status="rejected")

@@ -151,32 +151,73 @@ def _export_target(left: Node) -> str | None:
     return None
 
 
-_EXPORT_OBJECTS = {"exports", "module.exports"}
+def _is_exports_object(node: Node | None) -> bool:
+    """`exports`, `module.exports` or `module["exports"]`."""
+    if node is None:
+        return False
+    if node.type == "identifier":
+        return _txt(node) == "exports"
+    if node.type == "member_expression":
+        return (_txt(node.child_by_field_name("object")) == "module"
+                and _txt(node.child_by_field_name("property")) == "exports")
+    if node.type == "subscript_expression":
+        return (_txt(node.child_by_field_name("object")) == "module"
+                and _string_value(node.child_by_field_name("index")) == "exports")
+    if node.type == "parenthesized_expression" and node.named_children:
+        return _is_exports_object(node.named_children[0])
+    return False
+
+
+def _writes_exports(left: Node | None) -> bool:
+    """Assigning to `module.exports` itself, or to a key of an exports object."""
+    if left is None:
+        return False
+    if left.type != "identifier" and _is_exports_object(left):
+        return True
+    return (left.type in ("member_expression", "subscript_expression")
+            and _is_exports_object(left.child_by_field_name("object")))
 
 
 def runtime_exports(text: str) -> list[tuple[int, str]]:
     """Runtime CommonJS export writes anywhere in the file, as (line, snippet).
 
-    `module.exports = …`, `exports.x = …`, `exports["x"] = …`, and
-    `Object.defineProperty/assign(exports, …)`. TypeScript derives no typed
-    exports from these, so a `.ts` importer of the file sees nothing.
+    `module.exports = …`, `module["exports"] = …`, `exports.x = …`,
+    `exports["x"] = …`, and `Object.defineProperty/assign(exports, …)`.
+    TypeScript derives no typed exports from these, so a `.ts` importer of the
+    file sees nothing. (Kept separate from `_export_target`, which C2 uses.)
     """
     root, _ = parse(text)
     found = []
     for n in _walk(root):
         if n.type in ("assignment_expression", "augmented_assignment_expression"):
             left = n.child_by_field_name("left")
-            hit = left is not None and (
-                _export_target(left) is not None
-                or (left.type == "subscript_expression"
-                    and _txt(left.child_by_field_name("object")) in _EXPORT_OBJECTS))
-            if hit:
+            if _writes_exports(left):
                 found.append((n.start_point[0] + 1, _txt(left)))
         elif n.type == "call_expression":
             fn, args = n.child_by_field_name("function"), n.child_by_field_name("arguments")
-            if (_txt(fn) in ("Object.defineProperty", "Object.assign") and args is not None
-                    and args.named_children and _txt(args.named_children[0]) in _EXPORT_OBJECTS):
+            if (_txt(fn) in ("Object.defineProperty", "Object.defineProperties", "Object.assign")
+                    and args is not None and args.named_children
+                    and _is_exports_object(args.named_children[0])):
                 found.append((n.start_point[0] + 1, f"{_txt(fn)}({_txt(args.named_children[0])}, …)"))
+    return found
+
+
+def es_exports(text: str) -> list[tuple[int, str]]:
+    """Top-level ES/TS export statements other than `export = …`, as (line, snippet).
+
+    `export default`, `export const/function/class`, `export { … }`,
+    `export * from`, top-level `export type/interface` and `export import`.
+    Exports inside a `namespace` are nested, so they are not reported.
+    """
+    root, _ = parse(text)
+    found = []
+    for stmt in root.named_children:
+        if stmt.type != "export_statement":
+            continue
+        tokens = [c.type for c in stmt.children]
+        if tokens[:2] == ["export", "="]:
+            continue
+        found.append((stmt.start_point[0] + 1, " ".join(_txt(stmt).split())[:60]))
     return found
 
 
