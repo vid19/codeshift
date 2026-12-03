@@ -1,7 +1,7 @@
 """Orchestrator: the migration loop.
 
-Fixed across every experimental configuration. Only the Memory and Context
-objects handed to it change, which is what makes the comparison controlled.
+Shared lifecycle across experimental configurations. Memory, Context, and repair
+strategies are selectable; validation and checkpoint handling remain shared.
 
 Per file:
     gather context + memory -> migrate -> validate -> repair -> accept or roll back
@@ -24,25 +24,11 @@ from dataclasses import asdict, dataclass, field
 from .imports import update_callers
 from .llm import (SYSTEM_PROMPT, AgentResponse, LLMClient, Usage, build_migration_prompt,
                   build_repair_prompt, build_repair_prompt_with_context)
-from .slicing import es_exports, runtime_exports
 from .strategies import Context, Memory
 from .planner import MigrationPlan, plan_migration
 from .reporting import completion, test_comparison
+from .repair import dependency_context, diagnostic_counts, repair_choice, root_cause_prompt
 from .trace import Trace
-
-# One module convention (--module-convention on). tsx compiles ES `export`
-# declarations to getters, which changes what CommonJS require() returns, so a
-# migrated module exposes its API with a single `export =`.
-MODULE_CONVENTION = (
-    "Module convention: other files import this module, so expose its API only with "
-    "TypeScript `export =`, never with `module.exports`, `exports.x =`, "
-    "`Object.defineProperty(exports, ...)`, ES `export` declarations or `export default`. "
-    "TypeScript sees no typed exports from runtime assignments. A function or class: "
-    "`export = fn;` with a merged `namespace fn { ... }` for attached properties and public types. "
-    "An object of keys: `const api = { ... }; namespace api { /* types only */ } export = api;`. "
-    "require() must return the same keys and kinds as before. This rule is about exports only: "
-    "leave `const { a, b } = require('./x')` imports as they are. `import x = require('./x')` "
-    "binds the whole module and cannot destructure; `import { a } = require(...)` is invalid.")
 from .validator import Validator, TestResult, TypeError_, normalize_path
 
 
@@ -155,8 +141,7 @@ class Orchestrator:
                  memory: Memory, context: Context, llm: LLMClient,
                  trace: Trace, repair: str = "R1", max_repairs: int = 2,
                  context_budget: int = 16000, checkpoint_every: int = 0,
-                 plan: MigrationPlan | None = None, repair_context: bool = False,
-                 module_convention: bool = False):
+                 plan: MigrationPlan | None = None, repair_context: bool = False):
         self.plan = plan if plan is not None else plan_migration(index).plan
         self.task_constraints = {t.file: t.constraints for t in self.plan.tasks}
         self.work = work_dir
@@ -171,9 +156,9 @@ class Orchestrator:
         self.context_budget = context_budget
         self.checkpoint_every = checkpoint_every
         self.repair_context = repair_context
-        self.module_convention = module_convention
         self.pre_tests = None
         self.export_shapes = {}
+        self.accepted_constraints = {}
         validator.type_exports = {os.path.splitext(file)[0] + ".ts": sf.required_types
                                   for file, sf in index.files.items() if sf.required_types}
 
@@ -183,8 +168,9 @@ class Orchestrator:
         cfg = {"memory": self.memory.name, "context": self.context.name,
                "repair": self.repair, "model": self.llm.model,
                "provider": self.llm.provider, "max_repairs": self.max_repairs,
-               "repair_context": self.repair_context,
-               "module_convention": self.module_convention}
+               "repair_context": self.repair_context}
+        if self.repair == "R2":
+            cfg["r2_acceptance_policy"] = "task_boundary"
         self.pre_tests = pre_tests
         result = RunResult(config=cfg)
         started = time.time()
@@ -216,7 +202,7 @@ class Orchestrator:
                     result.checkpoint_failures += 1
 
         final = self._compile("final")
-        if self.repair == "R1" and not final.ok and not self._infrastructure_failed(final):
+        if self.repair in {"R1", "R2"} and not final.ok and not self._infrastructure_failed(final):
             final = self._final_repair(final, result)
         result.final_compile_ok = final.ok
         result.final_errors = len(final.errors)
@@ -281,9 +267,8 @@ class Orchestrator:
                               or "Compilation failed without diagnostics"))
 
     def _final_repair(self, current, result: RunResult):
-        sources = {os.path.splitext(o.rel_path)[0] + ".ts": o.rel_path for o in result.outcomes
-                   if o.status == "accepted"}
-        eligible = set(sources)
+        eligible = {os.path.splitext(o.rel_path)[0] + ".ts" for o in result.outcomes
+                    if o.status == "accepted"}
         attempts: dict[str, int] = {}
         while not current.ok:
             targets = sorted({normalize_path(e.file, self.work) for e in current.errors}
@@ -305,8 +290,6 @@ class Orchestrator:
                 self.trace.log("final_repair_start", file=target, attempt=attempts[target],
                                before=before)
                 prompt = build_repair_prompt(target, original.decode("utf-8"), errors)
-                if self._convention_applies(sources[target]):
-                    prompt = "## Migration constraints\n" + json.dumps([MODULE_CONVENTION]) + "\n\n" + prompt
                 fix = self._model_call(prompt, "final_repair", target, attempts[target])
                 result.final_repair_usage.add(fix.usage)
                 result.usage.add(fix.usage)
@@ -328,10 +311,6 @@ class Orchestrator:
                 if improved:
                     improved = not self._behavior_errors(target, self.export_shapes.get(target),
                                                          "final_repair", attempts[target])
-                if improved:
-                    # A final-repair patch must not bring back runtime CommonJS exports.
-                    improved = not self._convention_errors(target, sources[target], attempts[target],
-                                                           "final_repair")
                 if improved:
                     current = trial
                     if target not in result.final_repaired_files:
@@ -374,31 +353,108 @@ class Orchestrator:
         # Other migrated consumers can acquire diagnostics at their import sites.
         affected = {ts_rel, *(os.path.splitext(f)[0] + ".ts" for f in self.index.get(rel_path).importers)}
         errors = [e for e in res.errors if normalize_path(e.file, self.work) in affected]
-        errors += self._convention_errors(ts_rel, rel_path, iteration)
         return errors + self._behavior_errors(ts_rel, shape, "task", iteration)
 
-    def _convention_applies(self, rel_path):
-        return self.module_convention and bool(self.index.get(rel_path).importers)
+    def _r2_errors(self, res, ts_rel, rel_path, shape, iteration, baseline, changed_dependencies):
+        """The task gate: local feedback plus new repository errors and all edited exports."""
+        errors = self._task_errors(res, ts_rel, rel_path, shape, iteration)
+        introduced = diagnostic_counts(res.errors, self.work) - diagnostic_counts(baseline.errors, self.work)
+        # Edited dependencies must be clean too, even if a diagnostic predates
+        # this task. Only unrelated, unchanged baseline errors may remain.
+        required = introduced | diagnostic_counts(
+            [e for e in res.errors if normalize_path(e.file, self.work) in changed_dependencies], self.work)
+        remaining = required - diagnostic_counts(errors, self.work)
+        for error in res.errors:
+            signature = (normalize_path(error.file, self.work), error.code, error.message)
+            if remaining[signature] <= 0:
+                continue
+            remaining[signature] -= 1
+            errors.append(error)
+        for target in sorted(changed_dependencies):
+            expected = self.export_shapes[target]
+            if expected is not None and self.validator.module_shape(target) != expected:
+                errors.append(TypeError_(target, 1, 1, "EXPORTS",
+                    "R2 changed a previously accepted module's runtime exports."))
+        self.trace.log("r2_validation", file=ts_rel, iteration=iteration,
+                       new_repository_errors=sum(introduced.values()),
+                       changed_dependencies=sorted(changed_dependencies),
+                       validation_errors=[asdict(e) for e in errors])
+        return errors
 
-    def _convention_errors(self, ts_rel, rel_path, iteration, stage="task"):
-        if not self._convention_applies(rel_path):
-            return []
+    def _root_cause_attempt(self, rel_path, ts_rel, res, errors, decisions,
+                            out, constraints, memory, dependency_records, shape, baseline, history):
+        """One budgeted diagnosis+patch call; dependency changes join this task's checkpoint."""
+        context = dependency_context(self.index, rel_path, self.export_shapes,
+                                     errors, self.context_budget)
+        attempt = out.repair_iterations
+        self.trace.log("r2_context", file=ts_rel, attempt=attempt, files=context.files,
+                       omitted=context.omitted, allowed_files=context.allowed,
+                       chars=len(context.text), budget_tokens=self.context_budget)
+        with open(self.index.abs_path(ts_rel), encoding="utf-8") as fh:
+            current = fh.read()
+        if dependency_records:
+            memory += "\nProvisional dependency decisions for this task (uncommitted; supersede older memory):\n"
+            memory += json.dumps(dependency_records)
+        prompt = root_cause_prompt(ts_rel, current, errors, context, constraints, memory, history)
+        fix = self._model_call(prompt, "root_cause_repair", ts_rel, attempt)
+        out.usage.add(fix.usage)
         try:
-            with open(os.path.join(self.work, ts_rel)) as fh:
-                text = fh.read()
-        except OSError:
-            return []
-        writes, declared = runtime_exports(text), es_exports(text)
-        self.trace.log("module_convention", stage=stage, file=ts_rel, iteration=iteration,
-                       violations=[f"{line}: {what}" for line, what in writes + declared])
-        return ([TypeError_(ts_rel, line, 1, "CONVENTION",
-                            f"`{what}` is a runtime CommonJS export; importers get no types from it. "
-                            "Use a single `export =` (merge a namespace for keys and types).")
-                 for line, what in writes]
-                + [TypeError_(ts_rel, line, 1, "CONVENTION",
-                              f"`{what}` is an ES export; under tsx it changes what require() returns. "
-                              "Use a single `export =` and put public types in a merged namespace.")
-                   for line, what in declared])
+            if not fix.code.strip() or fix.stop_reason not in (None, "end_turn"):
+                raise ValueError("Empty or incomplete R2 replacement")
+            if self.llm.provider == "fake" and fix.raw == "<fake>":
+                target, rationale, replacement_decisions = ts_rel, "Simulated current-file repair", []
+            else:
+                target, rationale, replacement_decisions = repair_choice(fix.raw, context.allowed)
+            path = os.path.join(self.work, target)
+            if not os.path.realpath(path).startswith(os.path.realpath(self.work) + os.sep):
+                raise ValueError("R2 target is outside the working copy")
+            with open(path, "rb") as fh:
+                original = fh.read()
+            if len(fix.code) < 0.4 * len(original.decode("utf-8")):
+                raise ValueError("R2 replacement is abbreviated or truncated")
+        except ValueError as exc:
+            history.append({"attempt": attempt, "outcome": "invalid_response", "reason": str(exc)})
+            self.trace.log("r2_repair_end", file=ts_rel, attempt=attempt,
+                           outcome="invalid_response", reason=str(exc))
+            return res, errors, decisions
+
+        before = self._compile_details(res)
+        self.trace.log("r2_diagnosis", file=ts_rel, attempt=attempt, target=target,
+                       rationale=rationale, before=before)
+        # No candidate is committed or written to memory before the task passes.
+        # The outer task rollback restores all provisional dependency patches too.
+        retained = False
+        try:
+            _write(path, fix.code)
+            trial = self._compile("task_r2", file=rel_path, target=target, iteration=attempt)
+            if self._infrastructure_failed(trial):
+                self._abort_compiler(trial, rel_path)
+            changed = set(dependency_records)
+            if target != ts_rel:
+                changed.add(target)
+            trial_errors = self._r2_errors(trial, ts_rel, rel_path, shape, attempt, baseline, changed)
+            history.append({"attempt": attempt, "target": target, "rationale": rationale,
+                            "outcome": "provisional", "validation_errors": [asdict(e) for e in trial_errors]})
+            # Intermediate error changes are feedback, not an acceptance decision.
+            # Stop only when the full task gate passes, or the call budget expires.
+            retained = True
+            self.trace.log("r2_repair_end", file=ts_rel, target=target, attempt=attempt,
+                           rationale=rationale, outcome="provisional", task_ready=not trial_errors,
+                           before=before, after=self._compile_details(trial),
+                           validation_errors=[asdict(e) for e in trial_errors])
+            if target == ts_rel:
+                decisions = replacement_decisions
+            else:
+                dependency_records[target] = replacement_decisions
+            return trial, trial_errors, decisions
+        except Exception as exc:
+            self.trace.log("r2_repair_end", file=ts_rel, target=target, attempt=attempt,
+                           outcome="aborted", error_type=type(exc).__name__)
+            raise
+        finally:
+            if not retained:
+                with open(path, "wb") as fh:
+                    fh.write(original)
 
     def _migrate_one(self, rel_path: str, position: int) -> FileOutcome:
         out = FileOutcome(rel_path=rel_path, status="rejected")
@@ -413,6 +469,13 @@ class Orchestrator:
             self.trace.log("file_rejected", file=rel_path, reason="TypeScript destination exists")
             return out
         mem_snapshot = self.memory.checkpoint()
+        r2_baseline = None
+        if self.repair == "R2":
+            # Capture errors before renames/import updates or any model edits.
+            r2_baseline = self._compile("task_r2_baseline", file=rel_path)
+            if self._infrastructure_failed(r2_baseline):
+                self._rollback(out, mem_snapshot)
+                self._abort_compiler(r2_baseline, rel_path)
 
         with open(abs_js, encoding="utf-8") as fh:
             source = fh.read()
@@ -431,8 +494,6 @@ class Orchestrator:
         public_types = self.index.get(rel_path).required_types
         if public_types:
             constraints.append("Preserve these externally referenced type exports: " + ", ".join(public_types))
-        if self._convention_applies(rel_path):
-            constraints.append(MODULE_CONVENTION)
         if constraints:
             prompt = "## Migration constraints\n" + json.dumps(constraints) + "\n\n" + prompt
         resp = self._model_call(prompt, "migration", rel_path, 0)
@@ -464,7 +525,10 @@ class Orchestrator:
         if self._infrastructure_failed(res):
             self._rollback(out, mem_snapshot)
             self._abort_compiler(res, rel_path)
-        file_errors = self._task_errors(res, ts_rel, rel_path, shape, 0)
+        if self.repair == "R2":
+            file_errors = self._r2_errors(res, ts_rel, rel_path, shape, 0, r2_baseline, set())
+        else:
+            file_errors = self._task_errors(res, ts_rel, rel_path, shape, 0)
         out.first_pass_clean = not file_errors
         out.error_codes = sorted({e.code for e in file_errors})
         self.trace.log("validate", file=rel_path, iteration=0,
@@ -474,11 +538,29 @@ class Orchestrator:
                        output_tokens=resp.usage.output_tokens)
 
         resolved = []
+        dependency_records = {}
+        repair_history = []
         current = resp.code
         decisions = resp.decisions
 
         while file_errors and out.repair_iterations < self.max_repairs:
             out.repair_iterations += 1
+            if self.repair == "R2":
+                previous_errors = file_errors
+                try:
+                    res, file_errors, decisions = self._root_cause_attempt(
+                        rel_path, ts_rel, res, file_errors, decisions, out,
+                        constraints, mem, dependency_records, shape, r2_baseline, repair_history)
+                except Exception:
+                    self._rollback(out, mem_snapshot)
+                    raise
+                remaining = {(e.file, e.code, e.message) for e in file_errors}
+                resolved.extend(asdict(e) for e in previous_errors
+                                if (e.file, e.code, e.message) not in remaining)
+                self.trace.log("validate", file=rel_path, iteration=out.repair_iterations,
+                               errors=len(file_errors), codes=sorted({e.code for e in file_errors}),
+                               decisions=decisions)
+                continue
             if self.repair_context and ctx:
                 repair_prompt = build_repair_prompt_with_context(ts_rel, current, file_errors, ctx)
             else:
@@ -511,17 +593,44 @@ class Orchestrator:
             self.trace.log("file_rejected", file=rel_path,
                            remaining_errors=len(file_errors),
                            repairs=out.repair_iterations)
-            return self._rollback(out, mem_snapshot)
+            outcome = self._rollback(out, mem_snapshot)
+            if self.repair == "R2":
+                self.trace.log("r2_task_end", file=ts_rel, outcome="rolled_back",
+                               provisional_dependencies=sorted(dependency_records),
+                               validation_errors=[asdict(e) for e in file_errors])
+            return outcome
 
         # accepted: commit code and memory together
-        _git(["add", "-A"], self.work)
-        _git(["-c", "user.email=codeshift@local", "-c", "user.name=codeshift",
-              "commit", "-q", "-m", f"migrate {rel_path}"], self.work)
+        dependency_memory = {}
+        try:
+            if self.repair == "R2":
+                for target, updated_decisions in dependency_records.items():
+                    dependency_memory[target] = self.memory.record(
+                        target, updated_decisions,
+                        constraints=self.accepted_constraints.get(target, []), resolved_errors=resolved)
+                record = self.memory.record(ts_rel, decisions, constraints=constraints, resolved_errors=resolved)
+            _git(["add", "-A"], self.work)
+            _git(["-c", "user.email=codeshift@local", "-c", "user.name=codeshift",
+                  "commit", "-q", "-m", f"migrate {rel_path}"], self.work)
+        except Exception:
+            if self.repair == "R2":
+                # Unstage a failed commit before checkout restores the accepted
+                # checkpoint; otherwise checkout would restore the staged patch.
+                _git(["reset", "--mixed", "HEAD"], self.work)
+                self._rollback(out, mem_snapshot)
+            raise
         self.export_shapes[ts_rel] = shape
-        record = self.memory.record(ts_rel, decisions, constraints=constraints, resolved_errors=resolved)
+        self.accepted_constraints[ts_rel] = constraints
+        if self.repair != "R2":
+            record = self.memory.record(ts_rel, decisions, constraints=constraints, resolved_errors=resolved)
+        for target, updated_record in dependency_memory.items():
+            self.trace.log("r2_memory_updated", file=target, task=rel_path, record=updated_record)
         if record is not None:
             self.trace.log("memory_written", file=ts_rel, record=record)
         out.status = "accepted"
+        if self.repair == "R2":
+            self.trace.log("r2_task_end", file=ts_rel, outcome="accepted",
+                           repaired_dependencies=sorted(dependency_records))
         self.trace.log("file_accepted", file=rel_path,
                        repairs=out.repair_iterations,
                        decisions=len(decisions),

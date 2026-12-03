@@ -174,8 +174,9 @@ dynamic replanning or multi-file task execution.
    enumerable export names and types before and after migration. The trace records
    the baseline probe and each validation outcome. Literal relative imports in
    eligible callers are updated with the target rename in the same checkpoint.
-4. R1 sends compiler, export, and test failures to the migration model. The
-   default budget is two per-file repairs.
+4. R1 sends compiler, export, and test failures to the migration model. R2 can
+   instead investigate and patch a shared cause in an accepted direct dependency.
+   Both use the same default budget of two repair calls per task.
    Rejected tasks roll back source, caller edits, and memory.
 5. Compile and test the full repository after the tasks. Final compiler repairs
    have two attempts per accepted file. Retaining a candidate requires fewer
@@ -191,17 +192,73 @@ settings include `allowJs: true`, `checkJs: false`, `noEmit: true`, and
 | Flag | Effect |
 | --- | --- |
 | `--repair R0` | No task or final repair calls. Initial migrations still use the selected provider. |
+| `--repair R2` | Root-cause task repair: one current-file or accepted direct-dependency replacement per call. Uses the same final-repair fallback as R1. |
 | `--repair-context on\|off` | Default `off`. With `on`, per-file repairs reuse the related code selected for the initial migration prompt. C0 supplies no related code. Final repair uses its original prompt. |
 | `--max-repairs N` | Task repair limit, default 2; does not change the fixed final repair limit. |
 | `--checkpoint-every N` | Additional checkpoint tests every N processed files, default 0. Per-candidate and final validation still run. |
 | `--max-output-tokens N` | Optional ceiling for migration and repair responses. By default the runner queries the model limit and streams the response. The effective value is recorded in `run_start`. |
-| `--context-budget N` | Context selection budget, default 16000; current C1 uses a character-based token estimate. |
+| `--context-budget N` | Context selection budget, default 16000; also bounds R2 direct-dependency context. C1 and R2 use a four-characters-per-token estimate. |
 | `--runs-dir PATH` | Artifact root, default `runs`. |
 
 Exit status is 0 for a successful migration or planning-only run, and 1 for a
 completed but unsuccessful migration. Missing repository paths, handled planning
 failures, and task-level compiler infrastructure aborts return 2. Other setup/API
 errors can still exit separately or produce a traceback without a complete result.
+
+## R2 root-cause repair
+
+Select R2 with the existing repair flag; R1 remains the default:
+
+```bash
+python run.py --config configs/regexp-tree.json \
+  --memory M0 --context C0 --repair R2 --planner off \
+  --provider anthropic --model claude-haiku-5-5 --seed-label r2-strict-1
+```
+
+R2 receives the current task and fresh validation errors, plus whole direct
+dependency files from the working copy within `--context-budget`. Diagnostic
+references are prioritized; omitted files and reasons are logged. Accepted `.ts`
+versions are preferred. Unaccepted dependencies are read-only; transitive
+dependencies and files outside the working copy are excluded.
+
+This repair-specific context is supplied even with C0 and `--repair-context off`.
+C0/C1/C2 still select initial-migration context. The repair-context switch controls
+R1 task prompts; it does not disable R2's own dependency investigation.
+
+Each R2 call diagnoses the likely cause and returns one complete replacement for
+the current file or a supplied, already accepted direct dependency. There is no
+additional diagnosis call: invalid/empty responses also consume an attempt.
+The same `--max-repairs` budget applies to R1 and R2. Model/network retries remain
+subject to the existing shared client behavior and retry logging.
+
+R2 keeps valid replacements **provisionally between attempts**. Diagnostics may
+change or increase: the next call receives updated source, fresh feedback, and
+previous repair targets/rationales. Invalid targets, incomplete replacements, and
+malformed responses are still rejected immediately and consume an attempt.
+
+Acceptance is at the **task boundary**: task validation errors must be resolved,
+behavioral tests and checked exports must pass, and no new repository diagnostics
+may remain relative to the pre-task state. Every provisionally edited dependency's
+exports are rechecked, even if a later attempt edits another file. R2 captures that
+baseline with one extra compilation before each task; no extra LLM call is added.
+Diagnostic comparison uses file/code/message with multiplicity, ignoring position
+shifts. Existing unrelated baseline diagnostics do not by themselves block a task.
+
+Provisional changes and decisions are not committed to accepted state until the
+task passes. If its budget expires or compiler infrastructure fails, the task's
+code, caller edits, dependency edits, and memory roll back together. Successful
+dependency repairs update their module's memory record.
+Tests, compiler configuration, and unmigrated files cannot be selected as targets.
+
+`trace.jsonl` adds `r2_context`, `r2_diagnosis`, `r2_repair_end`, `r2_validation`,
+`r2_task_end`, and `r2_memory_updated` events. An attempt's `provisional` outcome is
+not task acceptance; `r2_task_end` records acceptance or rollback. R2 run config
+records `r2_acceptance_policy: "task_boundary"` to distinguish earlier experiments.
+Normal model/compile/validate events and usage metrics
+remain available; R2 calls count as task repair calls. Final repair is the same
+existing diagnostic-driven fallback for both R1 and R2, not another root-cause stage.
+R2 is verified with mocked responses/validation and real temporary Git checkpoints;
+its benefit on actual repositories still needs controlled API-backed experiments.
 
 ## Artifacts and diagnostics
 
@@ -329,13 +386,14 @@ migration quality on additional repositories.
 | `codeshift/strategies.py` | Pluggable Memory and Context interfaces and implementations. |
 | `codeshift/validator.py` | Compilation and behavioral test execution. |
 | `codeshift/orchestrator.py` | Migration loop, repair stages, checkpoints, and rollback. |
+| `codeshift/repair.py` | R2 dependency context, root-cause prompt, allowed-target validation, and diagnostic comparison. |
 | `codeshift/slicing.py` | tree-sitter symbol slicing used by C2 (imported symbols, referenced types, call sites). |
 | `codeshift/trace.py` | JSONL event logging. |
 | `codeshift/reporting.py` | Provenance, test comparisons, migration coverage, and type-quality counts. |
 | `run.py`, `configs/` | CLI, artifact serialization, and repository setup. |
 
-The shared baseline uses M0, C0, and R1. M2, C1, C2, and R0 are also available.
+The shared baseline uses M0, C0, and R1. M2, C1, C2, R0, and R2 are also available.
 C2 includes the signatures of imported symbols, the types those signatures
 reference, and call sites of the current file's exports, in that priority order.
-The CLI rejects M1, M3, and R2 before migration. `runs/` is gitignored. Share
+The CLI rejects M1 and M3 before migration. `runs/` is gitignored. Share
 selected summaries and diagnostic excerpts from the run artifacts.

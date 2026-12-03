@@ -33,7 +33,8 @@ def main() -> int:
                    help="override the repo path in the config")
     p.add_argument("--memory", default="M0", choices=["M0", "M1", "M2", "M3"])
     p.add_argument("--context", default="C0", choices=["C0", "C1", "C2"])
-    p.add_argument("--repair", default="R1", choices=["R0", "R1", "R2"])
+    p.add_argument("--repair", default="R1", choices=["R0", "R1", "R2"],
+                   help="R0: none; R1: current-file feedback; R2: bounded root-cause repair")
     p.add_argument("--provider", default="anthropic", choices=["anthropic", "fake"])
     p.add_argument("--model", default="claude-haiku-5-5",
                    help="cheap model while developing; switch for real runs")
@@ -47,8 +48,6 @@ def main() -> int:
     p.add_argument("--max-repairs", type=int, default=2)
     p.add_argument("--repair-context", choices=["on", "off"], default="off",
                    help="reuse selected context in per-file repair prompts")
-    p.add_argument("--module-convention", choices=["on", "off"], default="off",
-                   help="require `export =` instead of runtime CommonJS exports in migrated .ts files that have importers")
     p.add_argument("--context-budget", type=int, default=16000, help="tokens")
     p.add_argument("--checkpoint-every", type=int, default=0,
                    help="run additional checkpoint tests every N processed files (0 = disabled)")
@@ -61,7 +60,7 @@ def main() -> int:
         p.error("--max-output-tokens must be positive")
     started = time.monotonic()
     if not args.planner_only:
-        unsupported = {"M1", "M3", "R2"}.intersection((args.memory, args.context, args.repair))
+        unsupported = {"M1", "M3"}.intersection((args.memory, args.context, args.repair))
         if unsupported:
             p.error("Unimplemented strategies: " + ", ".join(sorted(unsupported)))
 
@@ -76,8 +75,6 @@ def main() -> int:
     tag = f"{cfg['repo']}__{args.memory}-{args.context}-{args.repair}__{args.seed_label}"
     if args.repair_context == "on":
         tag += "__repair-context-on"
-    if args.module_convention == "on":
-        tag += "__convention-on"
     if args.planner == "on":
         tag += "__planner-on"
     if args.planner_only:
@@ -150,7 +147,6 @@ def main() -> int:
         checkpoint_every=args.checkpoint_every,
         plan=planning.plan,
         repair_context=args.repair_context == "on",
-        module_convention=args.module_convention == "on",
     )
 
     t0 = time.time()
