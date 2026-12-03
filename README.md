@@ -7,11 +7,27 @@ no persistent memory, current-file context, and validation-feedback repair.
 The runner validates each migration candidate with the compiler and the original
 test suite. It records per-file outcomes, repair calls, and test regressions.
 
-## Set up CodeShift
+## Contents
+
+1. [Backend setup](#1-backend-setup)
+2. [Prepare a target repository](#2-prepare-a-target-repository)
+3. [Run migrations from the command line](#3-run-migrations-from-the-command-line)
+4. [Run with the frontend](#4-run-with-the-frontend)
+5. [Strategy reference](#5-strategy-reference)
+6. [Validation, repair, and CLI options](#6-validation-repair-and-cli-options)
+7. [Results and artifacts](#7-results-and-artifacts)
+8. [Comparable experiments and sharing](#8-comparable-experiments-and-sharing)
+9. [Add a repository](#9-add-a-repository)
+10. [Troubleshooting](#10-troubleshooting)
+11. [Tests and project layout](#11-tests-and-project-layout)
+
+## 1. Backend setup
 
 Run the commands below from the directory containing `run.py`.
 You need Python (development uses 3.11), Git, Node.js, and npm. Node must support
 `--import tsx`, which the Validator uses to run mixed JavaScript/TypeScript tests.
+
+### Python environment
 
 ```bash
 python3 -m venv .venv
@@ -19,6 +35,8 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 python run.py --help
 ```
+
+### API credentials
 
 Real LLM calls require an exported `ANTHROPIC_API_KEY`. Either export it in your
 shell or copy `.env.example` to `.env`, fill in your key, and load it explicitly:
@@ -35,7 +53,7 @@ set +a
 No credentials are needed for offline tests, Planner OFF planning-only runs, or
 fake-provider migration with Planner OFF.
 
-## Prepare the target repository
+## 2. Prepare a target repository
 
 Keep the target checkout outside the CodeShift source tree. The examples below
 use a sibling checkout at `../braces-master`; replace it with your repository path.
@@ -74,41 +92,17 @@ consistent across experiments.
 it, as in the examples below. Relative paths are resolved from your shell's
 current directory, not from the config file's directory.
 
-## React dashboard and API
-
-Build the React app and start the FastAPI backend from the repository root.
-FastAPI loads the repository's `.env` at startup. An exported
-`ANTHROPIC_API_KEY` takes precedence over the value in the file.
+For the pinned regexp-tree checkout, its package entry loads `dist` while the
+migration operates on `src`. If `dist` is absent, create the required symlink:
 
 ```bash
-python -m pip install -r requirements.txt
-npm --prefix frontend ci
-npm --prefix frontend run build
-python -m uvicorn codeshift.api:app --host 127.0.0.1 --port 8765
+(cd ../regexp-tree && ln -s src dist)
 ```
 
-Open `http://127.0.0.1:8765`. Choose a repository config and enter the checkout
-path, or use **Browse** on macOS. The dashboard runs the entire configured
-migration scope and uses dependencies installed in the checkout. Choose
-**Fake (offline)** to exercise the workflow without an Anthropic key.
-For a new repository, copy `configs/TEMPLATE.json` to a new file under
-`configs/` and edit its source folders and test command. Click **Refresh**
-below the config selector to update the dropdown.
+If `dist` already exists, inspect it before making changes. The expected link is
+`dist -> src`; this ensures tests execute the source being migrated.
 
-| Endpoint | Purpose |
-| --- | --- |
-| `POST /api/runs` | Start a migration and return its run ID. |
-| `GET /api/runs/{id}/progress` | Read structured trace events. Pass the returned `offset` on the next poll. |
-| `POST /api/runs/{id}/cancel` | Stop an active dashboard run and retain its progress. |
-| `GET /api/runs/{id}/result` | Read `result.json` after the run finishes. |
-| `GET /api/runs/{id}/trace` | Download `trace.jsonl`. |
-
-FastAPI serves the React build and API from the same local process. Each
-dashboard migration uses the same runner as `python run.py` and writes
-artifacts under `runs/dashboard/`. Terminal migrations continue to print
-their per-file progress as usual. API docs are available at `/docs`.
-
-## Run the baseline
+## 3. Run migrations from the command line
 
 ### 1. Check deterministic planning without migration
 
@@ -161,7 +155,77 @@ success.
 Use a **new `--seed-label` for each run**. It is an artifact label, not a model
 random seed. The runner requires a fresh output directory for each execution.
 
-## Optional LLM Planner
+## 4. Run with the frontend
+
+After completing Python and target-repository setup, build the React frontend
+and start the FastAPI backend from the repository root.
+FastAPI loads the repository's `.env` at startup. An exported
+`ANTHROPIC_API_KEY` takes precedence over the value in the file.
+
+### Build the frontend
+
+```bash
+npm --prefix frontend ci
+npm --prefix frontend run build
+```
+
+### Start the backend and open the dashboard
+
+```bash
+python -m uvicorn codeshift.api:app --host 127.0.0.1 --port 8765
+```
+
+Open `http://127.0.0.1:8765`. Choose a repository config and enter the checkout
+path, or use **Browse** on macOS. The dashboard runs the entire configured
+migration scope and uses dependencies installed in the checkout. R0, R1, and R2
+are available; R1 is the default. Choose
+**Fake (offline)** to exercise the workflow without an Anthropic key.
+For a new repository, copy `configs/TEMPLATE.json` to a new file under
+`configs/` and edit its source folders and test command. Click **Refresh**
+below the config selector to update the dropdown.
+
+### API endpoints
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/runs` | Start a migration and return its run ID. |
+| `GET /api/runs/{id}/progress` | Read structured trace events. Pass the returned `offset` on the next poll. |
+| `POST /api/runs/{id}/cancel` | Stop an active dashboard run and retain its progress. |
+| `GET /api/runs/{id}/result` | Read `result.json` after the run finishes. |
+| `GET /api/runs/{id}/trace` | Download `trace.jsonl`. |
+
+FastAPI serves the React build and API from the same local process. Each
+dashboard migration uses the same runner as `python run.py` and writes
+artifacts under `runs/dashboard/`. Terminal migrations continue to print
+their per-file progress as usual. API docs are available at `/docs`.
+
+Use **Progress** for file activity and cancellation, and **Evaluation** for the
+completed run's compilation, tests, token usage, cost, and file outcomes. Rebuild
+the frontend after UI changes, restart the backend after Python or `.env` changes,
+and refresh the browser. The backend inherits the Node/npm versions on its PATH.
+
+## 5. Strategy reference
+
+### Memory and context
+
+| Strategy | Purpose |
+| --- | --- |
+| M0 | No persistent migration memory. |
+| M2 | Accepted dependency type decisions, constraints, and resolved diagnostics. |
+| C0 | No selected cross-file context for initial migration. |
+| C1 | Related-file context selected for initial migration. |
+| C2 | Imported-symbol signatures, referenced types, and consumer call sites. |
+
+M2 stores accepted type decisions, constraints, and resolved diagnostics by
+module. Migration and per-file repair prompts receive available records for
+direct imports. The trace records `memory_written` and `memory_recalled`.
+
+```bash
+python run.py --config configs/braces.json --memory M2 --context C0 --repair R1 \
+  --planner off --provider anthropic --model claude-haiku-5-5 --seed-label memory-1
+```
+
+### Optional LLM Planner
 
 The Analyzer always produces dependency information, symbols, and a deterministic
 order. Both Planner modes produce the same typed `MigrationPlan`, containing one
@@ -195,51 +259,7 @@ Inspect `plan.json` for the raw response and recorded usage. The shared internal
 plan structure does not itself guarantee valid JSON from the LLM. There is no
 dynamic replanning or multi-file task execution.
 
-## Validation and repair behavior
-
-1. Run the original tests before migration. A failure emits a warning and marks the
-   final verdict unsuccessful. Check `pre_migration_tests_ok` before interpreting
-   behavioral preservation.
-2. For each candidate and per-file repair, compile with the generated project
-   settings and run the original test suite. The validator checks the target and
-   its direct TypeScript consumers. Temporary type imports check named types used
-   by JSDoc callers, with failures attributed to the module defining the type.
-3. When a CommonJS source module can be loaded, compare its runtime kind and
-   enumerable export names and types before and after migration. The trace records
-   the baseline probe and each validation outcome. Literal relative imports in
-   eligible callers are updated with the target rename in the same checkpoint.
-4. R1 sends compiler, export, and test failures to the migration model. R2 can
-   instead investigate and patch a shared cause in an accepted direct dependency.
-   Both use the same default budget of two repair calls per task.
-   Rejected tasks roll back source, caller edits, and memory.
-5. Compile and test the full repository after the tasks. Final compiler repairs
-   have two attempts per accepted file. Retaining a candidate requires fewer
-   diagnostics, no new diagnostic signatures, and passing behavioral validation.
-
-Compiler configuration failures, unexpected exits, and timeouts are distinguished
-from file diagnostics. Task-level compiler infrastructure failures abort the run;
-final-stage infrastructure failures stop final repair and are recorded in results.
-Compiler configuration is regenerated if rollback removes it. The generated
-settings include `allowJs: true`, `checkJs: false`, `noEmit: true`, and
-`skipLibCheck: true`; `strict` follows `--no-strict`.
-
-| Flag | Effect |
-| --- | --- |
-| `--repair R0` | No task or final repair calls. Initial migrations still use the selected provider. |
-| `--repair R2` | Root-cause task repair: one current-file or accepted direct-dependency replacement per call. Uses the same final-repair fallback as R1. |
-| `--repair-context on\|off` | Default `off`. With `on`, per-file repairs reuse the related code selected for the initial migration prompt. C0 supplies no related code. Final repair uses its original prompt. |
-| `--max-repairs N` | Task repair limit, default 2; does not change the fixed final repair limit. |
-| `--checkpoint-every N` | Additional checkpoint tests every N processed files, default 0. Per-candidate and final validation still run. |
-| `--max-output-tokens N` | Optional ceiling for migration and repair responses. By default the runner queries the model limit and streams the response. The effective value is recorded in `run_start`. |
-| `--context-budget N` | Context selection budget, default 16000; also bounds R2 direct-dependency context. C1 and R2 use a four-characters-per-token estimate. |
-| `--runs-dir PATH` | Artifact root, default `runs`. |
-
-Exit status is 0 for a successful migration or planning-only run, and 1 for a
-completed but unsuccessful migration. Missing repository paths, handled planning
-failures, and task-level compiler infrastructure aborts return 2. Other setup/API
-errors can still exit separately or produce a traceback without a complete result.
-
-## R2 root-cause repair
+### R2 root-cause repair
 
 Select R2 with the existing repair flag; R1 remains the default:
 
@@ -294,7 +314,51 @@ existing diagnostic-driven fallback for both R1 and R2, not another root-cause s
 R2 is verified with mocked responses/validation and real temporary Git checkpoints;
 its benefit on actual repositories still needs controlled API-backed experiments.
 
-## Artifacts and diagnostics
+## 6. Validation, repair, and CLI options
+
+1. Run the original tests before migration. A failure emits a warning and marks the
+   final verdict unsuccessful. Check `pre_migration_tests_ok` before interpreting
+   behavioral preservation.
+2. For each candidate and per-file repair, compile with the generated project
+   settings and run the original test suite. The validator checks the target and
+   its direct TypeScript consumers. Temporary type imports check named types used
+   by JSDoc callers, with failures attributed to the module defining the type.
+3. When a CommonJS source module can be loaded, compare its runtime kind and
+   enumerable export names and types before and after migration. The trace records
+   the baseline probe and each validation outcome. Literal relative imports in
+   eligible callers are updated with the target rename in the same checkpoint.
+4. R1 sends compiler, export, and test failures to the migration model. R2 can
+   instead investigate and patch a shared cause in an accepted direct dependency.
+   Both use the same default budget of two repair calls per task.
+   Rejected tasks roll back source, caller edits, and memory.
+5. Compile and test the full repository after the tasks. Final compiler repairs
+   have two attempts per accepted file. Retaining a candidate requires fewer
+   diagnostics, no new diagnostic signatures, and passing behavioral validation.
+
+Compiler configuration failures, unexpected exits, and timeouts are distinguished
+from file diagnostics. Task-level compiler infrastructure failures abort the run;
+final-stage infrastructure failures stop final repair and are recorded in results.
+Compiler configuration is regenerated if rollback removes it. The generated
+settings include `allowJs: true`, `checkJs: false`, `noEmit: true`, and
+`skipLibCheck: true`; `strict` follows `--no-strict`.
+
+| Flag | Effect |
+| --- | --- |
+| `--repair R0` | No task or final repair calls. Initial migrations still use the selected provider. |
+| `--repair R2` | Root-cause task repair: one current-file or accepted direct-dependency replacement per call. Uses the same final-repair fallback as R1. |
+| `--repair-context on\|off` | Default `off`. R1 task repairs reuse initial-migration context when enabled; C0 supplies none. R2 selects its own dependency context regardless of this flag. Final repair does not reuse selected context. |
+| `--max-repairs N` | Task repair limit, default 2; does not change the fixed final repair limit. |
+| `--checkpoint-every N` | Additional checkpoint tests every N processed files, default 0. Per-candidate and final validation still run. |
+| `--max-output-tokens N` | Optional ceiling for migration and repair responses. By default the runner queries the model limit and streams the response. The effective value is recorded in `run_start`. |
+| `--context-budget N` | Context selection budget, default 16000; also bounds R2 direct-dependency context. C1 and R2 use a four-characters-per-token estimate. |
+| `--runs-dir PATH` | Artifact root, default `runs`. |
+
+Exit status is 0 for a successful migration or planning-only run, and 1 for a
+completed but unsuccessful migration. Missing repository paths, handled planning
+failures, and task-level compiler infrastructure aborts return 2. Other setup/API
+errors can still exit separately or produce a traceback without a complete result.
+
+## 7. Results and artifacts
 
 Normal runs write to `runs/<repo>__<M>-<C>-<R>__<seed>/`. Planner ON adds
 `__planner-on`; planning-only adds `__planner-only`. Repair context ON adds
@@ -317,11 +381,12 @@ because rejected files are restored as JavaScript.
 Top-level LLM/token totals include task and final repairs; Planner usage is recorded
 separately under `planner`.
 
-### Matched strategy trials
+## 8. Comparable experiments and sharing
 
 Use the same pipeline commit, target checkout, dependency versions, model,
 strict mode, two per-file repairs, and Planner OFF for each comparison. Run
-two trials per configuration with distinct `--seed-label` values. Change the
+five trials per configuration with distinct `--seed-label` values (`run-1` through
+`run-5`) for the shared five-run protocol. Change the
 strategy being measured and keep the other run settings fixed.
 
 Start with the baseline command above and choose the repository's config.
@@ -333,7 +398,7 @@ The prepared targets use these upstream commits and source scopes.
 | `webpack-sources.json` | `42cee8e4cdc8893875ebad19580f25500c5ba527` | 27 | 89,991 |
 | `regexp-tree.json` | `ae3e1b2f82157437506983de680cf496e6c9e6be` | 45 | 404 |
 
-Each checkout has a package lock and uses Node 24.11.1, npm 11.6.2,
+The shared protocol pins Node 24.11.1, npm 11.6.2,
 TypeScript 7.0.2, tsx 4.23.15 and @types/node 24.19.2. Use the freshly
 prepared M0-C0-R1 run on the shared pipeline as the comparison baseline.
 
@@ -346,8 +411,9 @@ may reach the model's generation limit.
 
 The trace saves the system prompt, migration and repair requests and responses,
 model stop reasons, and token usage per call. Per-file repair receives the
-current TypeScript and validation feedback. The repair-context flag controls
-whether the prompt includes the source context selected for the file.
+current TypeScript and validation feedback. For R1, the repair-context flag controls
+whether the prompt includes the source context selected for the file. R2 instead
+selects its own direct-dependency context.
 
 The result summary includes the run flags, source and runner commits, checkout
 status, installed tool versions, lockfile hash, total elapsed time, and estimated
@@ -362,18 +428,24 @@ Other output formats still report suite status.
 assertions. Assertion counts identify code to review for safety. The summary
 also records whether the generated compiler config changed during the run.
 
-### M2 dependency memory
+Keep valid unsuccessful runs; do not rerun them because their outcomes look bad.
+For infrastructure failures, preserve the failed attempt for diagnosis and follow
+the team's retry protocol. Share `result.json` and `trace.jsonl` from each run,
+keeping the run-folder names when creating a ZIP.
 
-M2 stores accepted type decisions, constraints, and resolved diagnostics by
-module. Migration and per-file repair prompts receive available records for
-direct imports. The trace records `memory_written` and `memory_recalled`.
+## 9. Add a repository
 
-```bash
-python run.py --config configs/braces.json --memory M2 --context C0 --repair R1 \
-  --planner off --provider anthropic --model claude-haiku-5-5 --seed-label memory-1
-```
+1. Check out the target source version outside CodeShift and install its original
+   dependencies plus `typescript`, `tsx`, and `@types/node` as above.
+2. Copy `configs/TEMPLATE.json` to `configs/<name>.json`.
+3. Set `repo` (artifact label), `path`, `source_dirs`, `extra_files`, `test_command`,
+   and `exclude` (regex patterns). Check whether source code lives in `lib` or `src`.
+4. Use the actual test runner command, including setup hooks. Avoid conflating
+   unrelated lint failures with behavioral tests; preserve the original test files.
+5. Verify original tests directly with the same `tsx` loader before spending on
+   migration. Then run planning-only, a fake smoke run, and a real strict baseline.
 
-## Troubleshooting
+## 10. Troubleshooting
 
 | Symptom | Check |
 | --- | --- |
@@ -387,19 +459,7 @@ python run.py --config configs/braces.json --memory M2 --context C0 --repair R1 
 | Compiler exits 127 / executable not found | Check the saved compiler stderr and target compiler installation. Update to the current Validator, which resolves relative working-copy paths correctly. |
 | Missing `result.json` | Check terminal output and the latest events in `trace.jsonl` for an early abort. |
 
-## Add a repository
-
-1. Check out the target source version outside CodeShift and install its original
-   dependencies plus `typescript`, `tsx`, and `@types/node` as above.
-2. Copy `configs/TEMPLATE.json` to `configs/<name>.json`.
-3. Set `repo` (artifact label), `path`, `source_dirs`, `extra_files`, `test_command`,
-   and `exclude` (regex patterns). Check whether source code lives in `lib` or `src`.
-4. Use the actual test runner command, including setup hooks. Avoid conflating
-   unrelated lint failures with behavioral tests; preserve the original test files.
-5. Verify original tests directly with the same `tsx` loader before spending on
-   migration. Then run planning-only, a fake smoke run, and a real strict baseline.
-
-## Team handoff and verification
+## 11. Tests and project layout
 
 ```bash
 python -m unittest discover -s tests -v

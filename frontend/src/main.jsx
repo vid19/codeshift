@@ -40,7 +40,8 @@ function collectFiles(job, events, result, ended) {
   let active;
   for (const event of events) {
     if (event.event === 'task_started' || event.event === 'migrate_start') active = files.get(event.file);
-    const row = event.stage === 'task_repair' ? active : files.get(event.file) ?? migrated.get(event.file);
+    const taskRepair = ['task_repair', 'root_cause_repair'].includes(event.stage);
+    const row = taskRepair ? active : files.get(event.file) ?? migrated.get(event.file);
     if (!row) continue;
     const record = message => row.activity.push({message, time: event.t});
     switch (event.event) {
@@ -54,10 +55,11 @@ function collectFiles(job, events, result, ended) {
           break;
         }
         row.calls += 1;
-        if (event.stage === 'task_repair') {
+        if (taskRepair) {
           row.repairs += 1;
           row.status = 'repairing';
-          record('The model was asked to make repair attempt ' + event.attempt + '.');
+          record('The model was asked to make ' + (event.stage === 'root_cause_repair' ? 'root-cause ' : '')
+            + 'repair attempt ' + event.attempt + '.');
         } else {
           record('The file was sent to the model for migration.');
         }
@@ -407,7 +409,7 @@ function App() {
             <div className="options">
               <Select label="Memory" value={settings.memory} onChange={value => set('memory', value)}><option value="M0">None</option><option>M2</option></Select>
               <Select label="Context" value={settings.context} onChange={value => set('context', value)}><option>C0</option><option>C1</option><option>C2</option></Select>
-              <Select label="Repair" value={settings.repair} onChange={value => set('repair', value)}><option>R0</option><option>R1</option><option disabled>R2 · unavailable</option></Select>
+              <Select label="Repair" value={settings.repair} onChange={value => set('repair', value)}><option>R0</option><option>R1</option><option>R2</option></Select>
               <Select label="Provider" value={settings.provider} onChange={value => set('provider', value)}><option value="anthropic">Anthropic</option><option value="fake">Fake (offline)</option></Select>
             </div>
             {settings.context !== 'C0' && <label className="check"><input type="checkbox" checked={settings.repair_context}
