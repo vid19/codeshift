@@ -48,6 +48,8 @@ def main(argv=None) -> int:
     p.add_argument("--max-repairs", type=int, default=2)
     p.add_argument("--repair-context", choices=["on", "off"], default="off",
                    help="reuse selected context in per-file repair prompts")
+    p.add_argument("--module-convention", choices=["on", "off"], default="off",
+                   help="require `export =` instead of runtime CommonJS exports in migrated .ts files that have importers")
     p.add_argument("--context-budget", type=int, default=16000, help="tokens")
     p.add_argument("--checkpoint-every", type=int, default=0,
                    help="run additional checkpoint tests every N processed files (0 = disabled)")
@@ -75,6 +77,8 @@ def main(argv=None) -> int:
     tag = f"{cfg['repo']}__{args.memory}-{args.context}-{args.repair}__{args.seed_label}"
     if args.repair_context == "on":
         tag += "__repair-context-on"
+    if args.module_convention == "on":
+        tag += "__convention-on"
     if args.planner == "on":
         tag += "__planner-on"
     if args.planner_only:
@@ -147,6 +151,7 @@ def main(argv=None) -> int:
         checkpoint_every=args.checkpoint_every,
         plan=planning.plan,
         repair_context=args.repair_context == "on",
+        module_convention=args.module_convention == "on",
     )
 
     t0 = time.time()

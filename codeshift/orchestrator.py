@@ -24,11 +24,26 @@ from dataclasses import asdict, dataclass, field
 from .imports import update_callers
 from .llm import (SYSTEM_PROMPT, AgentResponse, LLMClient, Usage, build_migration_prompt,
                   build_repair_prompt, build_repair_prompt_with_context)
+from .slicing import es_exports, runtime_exports
 from .strategies import Context, Memory
 from .planner import MigrationPlan, plan_migration
 from .reporting import completion, test_comparison
 from .repair import dependency_context, diagnostic_counts, repair_choice, root_cause_prompt
 from .trace import Trace
+
+# One module convention (--module-convention on). tsx compiles ES `export`
+# declarations to getters, which changes what CommonJS require() returns, so a
+# migrated module exposes its API with a single `export =`.
+MODULE_CONVENTION = (
+    "Module convention: other files import this module, so expose its API only with "
+    "TypeScript `export =`, never with `module.exports`, `exports.x =`, "
+    "`Object.defineProperty(exports, ...)`, ES `export` declarations or `export default`. "
+    "TypeScript sees no typed exports from runtime assignments. A function or class: "
+    "`export = fn;` with a merged `namespace fn { ... }` for attached properties and public types. "
+    "An object of keys: `const api = { ... }; namespace api { /* types only */ } export = api;`. "
+    "require() must return the same keys and kinds as before. This rule is about exports only: "
+    "leave `const { a, b } = require('./x')` imports as they are. `import x = require('./x')` "
+    "binds the whole module and cannot destructure; `import { a } = require(...)` is invalid.")
 from .validator import Validator, TestResult, TypeError_, normalize_path
 
 
@@ -141,7 +156,8 @@ class Orchestrator:
                  memory: Memory, context: Context, llm: LLMClient,
                  trace: Trace, repair: str = "R1", max_repairs: int = 2,
                  context_budget: int = 16000, checkpoint_every: int = 0,
-                 plan: MigrationPlan | None = None, repair_context: bool = False):
+                 plan: MigrationPlan | None = None, repair_context: bool = False,
+                 module_convention: bool = False):
         self.plan = plan if plan is not None else plan_migration(index).plan
         self.task_constraints = {t.file: t.constraints for t in self.plan.tasks}
         self.work = work_dir
@@ -156,6 +172,7 @@ class Orchestrator:
         self.context_budget = context_budget
         self.checkpoint_every = checkpoint_every
         self.repair_context = repair_context
+        self.module_convention = module_convention
         self.pre_tests = None
         self.export_shapes = {}
         self.accepted_constraints = {}
@@ -168,7 +185,8 @@ class Orchestrator:
         cfg = {"memory": self.memory.name, "context": self.context.name,
                "repair": self.repair, "model": self.llm.model,
                "provider": self.llm.provider, "max_repairs": self.max_repairs,
-               "repair_context": self.repair_context}
+               "repair_context": self.repair_context,
+               "module_convention": self.module_convention}
         if self.repair == "R2":
             cfg["r2_acceptance_policy"] = "task_boundary"
         self.pre_tests = pre_tests
@@ -271,8 +289,9 @@ class Orchestrator:
                               or "Compilation failed without diagnostics"))
 
     def _final_repair(self, current, result: RunResult):
-        eligible = {os.path.splitext(o.rel_path)[0] + ".ts" for o in result.outcomes
-                    if o.status == "accepted"}
+        sources = {os.path.splitext(o.rel_path)[0] + ".ts": o.rel_path for o in result.outcomes
+                   if o.status == "accepted"}
+        eligible = set(sources)
         attempts: dict[str, int] = {}
         while not current.ok:
             targets = sorted({normalize_path(e.file, self.work) for e in current.errors}
@@ -294,6 +313,8 @@ class Orchestrator:
                 self.trace.log("final_repair_start", file=target, attempt=attempts[target],
                                before=before)
                 prompt = build_repair_prompt(target, original.decode("utf-8"), errors)
+                if self._convention_applies(sources[target]):
+                    prompt = "## Migration constraints\n" + json.dumps([MODULE_CONVENTION]) + "\n\n" + prompt
                 fix = self._model_call(prompt, "final_repair", target, attempts[target])
                 result.final_repair_usage.add(fix.usage)
                 result.usage.add(fix.usage)
@@ -315,6 +336,10 @@ class Orchestrator:
                 if improved:
                     improved = not self._behavior_errors(target, self.export_shapes.get(target),
                                                          "final_repair", attempts[target])
+                if improved:
+                    # A final-repair patch must not bring back runtime CommonJS exports.
+                    improved = not self._convention_errors(target, sources[target], attempts[target],
+                                                           "final_repair")
                 if improved:
                     current = trial
                     if target not in result.final_repaired_files:
@@ -357,7 +382,31 @@ class Orchestrator:
         # Other migrated consumers can acquire diagnostics at their import sites.
         affected = {ts_rel, *(os.path.splitext(f)[0] + ".ts" for f in self.index.get(rel_path).importers)}
         errors = [e for e in res.errors if normalize_path(e.file, self.work) in affected]
+        errors += self._convention_errors(ts_rel, rel_path, iteration)
         return errors + self._behavior_errors(ts_rel, shape, "task", iteration)
+
+    def _convention_applies(self, rel_path):
+        return self.module_convention and bool(self.index.get(rel_path).importers)
+
+    def _convention_errors(self, ts_rel, rel_path, iteration, stage="task"):
+        if not self._convention_applies(rel_path):
+            return []
+        try:
+            with open(os.path.join(self.work, ts_rel)) as fh:
+                text = fh.read()
+        except OSError:
+            return []
+        writes, declared = runtime_exports(text), es_exports(text)
+        self.trace.log("module_convention", stage=stage, file=ts_rel, iteration=iteration,
+                       violations=[f"{line}: {what}" for line, what in writes + declared])
+        return ([TypeError_(ts_rel, line, 1, "CONVENTION",
+                            f"`{what}` is a runtime CommonJS export; importers get no types from it. "
+                            "Use a single `export =` (merge a namespace for keys and types).")
+                 for line, what in writes]
+                + [TypeError_(ts_rel, line, 1, "CONVENTION",
+                              f"`{what}` is an ES export; under tsx it changes what require() returns. "
+                              "Use a single `export =` and put public types in a merged namespace.")
+                   for line, what in declared])
 
     def _r2_errors(self, res, ts_rel, rel_path, shape, iteration, baseline, changed_dependencies):
         """The task gate: local feedback plus new repository errors and all edited exports."""
@@ -375,6 +424,8 @@ class Orchestrator:
             remaining[signature] -= 1
             errors.append(error)
         for target in sorted(changed_dependencies):
+            source = next(f for f in self.index.files if os.path.splitext(f)[0] + ".ts" == target)
+            errors += self._convention_errors(target, source, iteration, "task_r2")
             expected = self.export_shapes[target]
             if expected is not None and self.validator.module_shape(target) != expected:
                 errors.append(TypeError_(target, 1, 1, "EXPORTS",
@@ -399,7 +450,12 @@ class Orchestrator:
         if dependency_records:
             memory += "\nProvisional dependency decisions for this task (uncommitted; supersede older memory):\n"
             memory += json.dumps(dependency_records)
-        prompt = root_cause_prompt(ts_rel, current, errors, context, constraints, memory, history)
+        repair_constraints = list(constraints)
+        if self.module_convention and MODULE_CONVENTION not in repair_constraints:
+            if any(self._convention_applies(f) for f in self.index.files
+                   if os.path.splitext(f)[0] + ".ts" in context.allowed):
+                repair_constraints.append(MODULE_CONVENTION)
+        prompt = root_cause_prompt(ts_rel, current, errors, context, repair_constraints, memory, history)
         fix = self._model_call(prompt, "root_cause_repair", ts_rel, attempt)
         out.usage.add(fix.usage)
         try:
@@ -498,6 +554,8 @@ class Orchestrator:
         public_types = self.index.get(rel_path).required_types
         if public_types:
             constraints.append("Preserve these externally referenced type exports: " + ", ".join(public_types))
+        if self._convention_applies(rel_path):
+            constraints.append(MODULE_CONVENTION)
         if constraints:
             prompt = "## Migration constraints\n" + json.dumps(constraints) + "\n\n" + prompt
         resp = self._model_call(prompt, "migration", rel_path, 0)

@@ -104,6 +104,31 @@ class RootCauseTests(unittest.TestCase):
         self.assertEqual(self.events('r2_task_end')[0]['outcome'], 'accepted')
         self.assertEqual(self.events('model_request')[-1]['stage'], 'root_cause_repair')
 
+    def test_dependency_convention_violation_is_repaired_before_acceptance(self):
+        self.orch.module_convention = True
+        invalid = FIXED_DEP.replace('export = NFA;', 'module.exports = NFA;')
+        out = self.run_task(
+            [compile_result(diagnostic()), compile_result(), compile_result()],
+            [response(code=invalid), response()])
+        self.assertEqual(out.status, 'accepted')
+        self.assertEqual(out.repair_iterations, 2)
+        self.assertEqual((self.work/'dep.ts').read_text(), FIXED_DEP)
+        first = self.events('r2_repair_end')[0]
+        self.assertFalse(first['task_ready'])
+        self.assertIn('CONVENTION', [e['code'] for e in first['validation_errors']])
+        self.assertIn('Module convention', self.events('model_request')[1]['prompt'])
+
+    def test_unresolved_dependency_convention_rolls_back_task(self):
+        self.orch.module_convention = True
+        self.orch.max_repairs = 1
+        invalid = FIXED_DEP.replace('export = NFA;', 'export default NFA;')
+        out = self.run_task([compile_result(diagnostic()), compile_result()],
+                            [response(code=invalid)])
+        self.assertEqual(out.status, 'rejected')
+        self.assertEqual((self.work/'dep.ts').read_text(), DEP)
+        self.assertTrue((self.work/'main.js').is_file())
+        self.assertEqual(self.memory.checkpoint(), self.memory_before)
+
     def test_partial_dependency_patch_is_restored_if_task_exhausts_budget(self):
         local = diagnostic(code='TS2322', message='Local mismatch')
         out = self.run_task([compile_result(diagnostic(), local), compile_result(local), compile_result(local)],
@@ -347,6 +372,21 @@ class RootCauseTests(unittest.TestCase):
         self.assertEqual(result.final_repair_iterations, 1)
         self.assertTrue(result.final_compile_ok)
         self.assertEqual(self.events('model_request')[-1]['stage'], 'final_repair')
+
+    def test_r2_final_repair_preserves_dependency_module_convention(self):
+        self.orch.module_convention = True
+        (self.work/'main.ts').write_text(TS)
+        self.orch._migrate_one = Mock(side_effect=lambda file, i: FileOutcome(file, 'accepted'))
+        self.validator.compile.side_effect = [compile_result(diagnostic('dep.ts')),
+                                              compile_result(), compile_result()]
+        self.llm.complete.return_value = AgentResponse(
+            FIXED_DEP.replace('export = NFA;', 'module.exports = NFA;'), usage=Usage(10, 5, 1))
+        result = self.orch.run()
+        self.assertEqual(result.final_repair_iterations, 2)
+        self.assertEqual(result.final_repaired_files, [])
+        self.assertEqual((self.work/'dep.ts').read_text(), DEP)
+        self.assertIn('Module convention', self.events('model_request')[0]['prompt'])
+        self.assertTrue(result.config['module_convention'])
 
     def test_cli_enables_r2_and_keeps_default_r1_with_offline_provider(self):
         import run
