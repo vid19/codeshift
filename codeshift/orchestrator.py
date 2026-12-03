@@ -179,6 +179,7 @@ class Orchestrator:
 
         order = [t.file for t in self.plan.tasks]
         for i, rel_path in enumerate(order, 1):
+            self.trace.log("task_started", file=rel_path, position=i)
             print(f"  [{i}/{len(self.index.order)}] {rel_path} ...",
                   end="", flush=True)
             memory_before = self.memory.checkpoint()
@@ -194,6 +195,8 @@ class Orchestrator:
                   f"{outcome.usage.calls} calls)", flush=True)
             result.outcomes.append(outcome)
             result.usage.add(outcome.usage)
+            self.trace.log("task_finished", file=rel_path, status=outcome.status,
+                           repairs=outcome.repair_iterations, calls=outcome.usage.calls)
 
             if self.checkpoint_every and i % self.checkpoint_every == 0:
                 tr = self.validator.test()
@@ -201,6 +204,7 @@ class Orchestrator:
                 if not tr.ok:
                     result.checkpoint_failures += 1
 
+        self.trace.log("final_validation_start")
         final = self._compile("final")
         if self.repair in {"R1", "R2"} and not final.ok and not self._infrastructure_failed(final):
             final = self._final_repair(final, result)

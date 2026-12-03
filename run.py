@@ -26,7 +26,7 @@ from codeshift.trace import Trace
 from codeshift.validator import Validator
 
 
-def main() -> int:
+def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="CodeShift migration run")
     p.add_argument("--config", required=True, help="repo config JSON")
     p.add_argument("--repo-path", default=None,
@@ -55,7 +55,7 @@ def main() -> int:
                    help="disable tsc strict mode (smoke testing only)")
     p.add_argument("--runs-dir", default="runs")
     p.add_argument("--seed-label", default="1", help="label to distinguish repeat runs")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if args.max_output_tokens is not None and args.max_output_tokens < 1:
         p.error("--max-output-tokens must be positive")
     started = time.monotonic()

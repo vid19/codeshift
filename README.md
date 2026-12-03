@@ -31,7 +31,7 @@ source .env
 set +a
 ```
 
-**The application does not load `.env` automatically.** Do not commit API keys.
+**The terminal runner does not load `.env` automatically.** Do not commit API keys.
 No credentials are needed for offline tests, Planner OFF planning-only runs, or
 fake-provider migration with Planner OFF.
 
@@ -73,6 +73,40 @@ consistent across experiments.
 `configs/braces.json` defaults to `../braces-master`. Pass `--repo-path` to override
 it, as in the examples below. Relative paths are resolved from your shell's
 current directory, not from the config file's directory.
+
+## React dashboard and API
+
+Build the React app and start the FastAPI backend from the repository root.
+FastAPI loads the repository's `.env` at startup. An exported
+`ANTHROPIC_API_KEY` takes precedence over the value in the file.
+
+```bash
+python -m pip install -r requirements.txt
+npm --prefix frontend ci
+npm --prefix frontend run build
+python -m uvicorn codeshift.api:app --host 127.0.0.1 --port 8765
+```
+
+Open `http://127.0.0.1:8765`. Choose a repository config and enter the checkout
+path, or use **Browse** on macOS. The dashboard runs the entire configured
+migration scope and uses dependencies installed in the checkout. Choose
+**Fake (offline)** to exercise the workflow without an Anthropic key.
+For a new repository, copy `configs/TEMPLATE.json` to a new file under
+`configs/` and edit its source folders and test command. Click **Refresh**
+below the config selector to update the dropdown.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/runs` | Start a migration and return its run ID. |
+| `GET /api/runs/{id}/progress` | Read structured trace events. Pass the returned `offset` on the next poll. |
+| `POST /api/runs/{id}/cancel` | Stop an active dashboard run and retain its progress. |
+| `GET /api/runs/{id}/result` | Read `result.json` after the run finishes. |
+| `GET /api/runs/{id}/trace` | Download `trace.jsonl`. |
+
+FastAPI serves the React build and API from the same local process. Each
+dashboard migration uses the same runner as `python run.py` and writes
+artifacts under `runs/dashboard/`. Terminal migrations continue to print
+their per-file progress as usual. API docs are available at `/docs`.
 
 ## Run the baseline
 
