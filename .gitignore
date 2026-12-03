@@ -13,3 +13,7 @@ runs/
 
 # macOS
 .DS_Store
+
+# React build and dependencies
+frontend/dist/
+frontend/node_modules/
