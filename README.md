@@ -241,59 +241,24 @@ errors can still exit separately or produce a traceback without a complete resul
 
 ## R2 root-cause repair
 
-Select R2 with the existing repair flag; R1 remains the default:
+Use `--repair R2` to diagnose shared causes and repair either the current file
+or an already accepted direct dependency. R1 remains the default.
 
 ```bash
 python run.py --config configs/regexp-tree.json \
-  --memory M0 --context C0 --repair R2 --planner off \
-  --provider anthropic --model claude-haiku-5-5 --seed-label r2-strict-1
+  --memory M0 --context C1 --repair R2 --planner off \
+  --provider anthropic --model claude-haiku-5-5 --seed-label r2-run-1
 ```
 
-R2 receives the current task and fresh validation errors, plus whole direct
-dependency files from the working copy within `--context-budget`. Diagnostic
-references are prioritized; omitted files and reasons are logged. Accepted `.ts`
-versions are preferred. Unaccepted dependencies are read-only; transitive
-dependencies and files outside the working copy are excluded.
-
-This repair-specific context is supplied even with C0 and `--repair-context off`.
-C0/C1/C2 still select initial-migration context. The repair-context switch controls
-R1 task prompts; it does not disable R2's own dependency investigation.
-
-Each R2 call diagnoses the likely cause and returns one complete replacement for
-the current file or a supplied, already accepted direct dependency. There is no
-additional diagnosis call: invalid/empty responses also consume an attempt.
-The same `--max-repairs` budget applies to R1 and R2. Model/network retries remain
-subject to the existing shared client behavior and retry logging.
-
-R2 keeps valid replacements **provisionally between attempts**. Diagnostics may
-change or increase: the next call receives updated source, fresh feedback, and
-previous repair targets/rationales. Invalid targets, incomplete replacements, and
-malformed responses are still rejected immediately and consume an attempt.
-
-Acceptance is at the **task boundary**: task validation errors must be resolved,
-behavioral tests and checked exports must pass, and no new repository diagnostics
-may remain relative to the pre-task state. Every provisionally edited dependency's
-exports are rechecked, even if a later attempt edits another file. R2 captures that
-baseline with one extra compilation before each task; no extra LLM call is added.
-Diagnostic comparison uses file/code/message with multiplicity, ignoring position
-shifts. Existing unrelated baseline diagnostics do not by themselves block a task.
-
-Provisional changes and decisions are not committed to accepted state until the
-task passes. If its budget expires or compiler infrastructure fails, the task's
-code, caller edits, dependency edits, and memory roll back together. Successful
-dependency repairs update their module's memory record.
-Tests, compiler configuration, and unmigrated files cannot be selected as targets.
-
-`trace.jsonl` adds `r2_context`, `r2_diagnosis`, `r2_repair_end`, `r2_validation`,
-`r2_task_end`, and `r2_memory_updated` events. An attempt's `provisional` outcome is
-not task acceptance; `r2_task_end` records acceptance or rollback. R2 run config
-records `r2_acceptance_policy: "task_boundary"` to distinguish earlier experiments.
-Normal model/compile/validate events and usage metrics
-remain available; R2 calls count as task repair calls. Final repair is the same
-existing diagnostic-driven fallback for both R1 and R2, not another root-cause stage.
-R2 is verified with mocked responses/validation and real temporary Git checkpoints;
-its benefit on actual repositories still needs controlled API-backed experiments.
-
+- R2 selects fresh direct-dependency context within `--context-budget`, independently
+  of C0/C1/C2 and `--repair-context`, which controls context reuse for R1 repairs.
+- Each attempt replaces one allowed file; the default limit is two attempts per task.
+  Tests, configuration, and unmigrated dependencies cannot be edited.
+- Patches remain provisional until task validation passes with no new repository
+  diagnostics and passing behavioral/export checks, including module convention
+  when enabled. Otherwise, task and dependency edits are rolled back together.
+- R2 uses the same final compilation-repair stage as R1. Context, diagnoses, repair
+  targets, and acceptance outcomes are recorded in `trace.jsonl`.
 
 ## Artifacts and diagnostics
 
