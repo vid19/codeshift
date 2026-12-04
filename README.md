@@ -1,17 +1,34 @@
 # CodeShift
 
 CodeShift migrates Node.js JavaScript repositories to TypeScript and records the
-process for controlled experiments. The baseline is **M0 + C0 + R1, Planner OFF**:
+process for controlled experiments. The baseline is **M0 + C0 + R1**:
 no persistent memory, current-file context, and validation-feedback repair.
 
 The runner validates each migration candidate with the compiler and the original
 test suite. It records per-file outcomes, repair calls, and test regressions.
 
-## Set up CodeShift
+## Contents
+
+1. [Backend setup](#1-backend-setup)
+2. [Target repository setup](#2-target-repository-setup)
+3. [Run from the command line](#3-run-from-the-command-line)
+4. [Run with the frontend](#4-run-with-the-frontend)
+5. [Validation and repair](#5-validation-and-repair)
+6. [Results and diagnostics](#6-results-and-diagnostics)
+7. [Experiments and reproducibility](#7-experiments-and-reproducibility)
+8. [Add a repository](#8-add-a-repository)
+9. [Troubleshooting](#9-troubleshooting)
+10. [Verification and project layout](#10-verification-and-project-layout)
+
+Quick links: [API credentials](#12-api-credentials) · [Experiment versions](#72-experiment-environment) · [R2 repair](#53-r2-root-cause-repair) · [Offline tests](#101-offline-verification)
+
+## 1. Backend setup
 
 Run the commands below from the directory containing `run.py`.
 You need Python (development uses 3.11), Git, Node.js, and npm. Node must support
 `--import tsx`, which the Validator uses to run mixed JavaScript/TypeScript tests.
+
+### 1.1 Python environment
 
 ```bash
 python3 -m venv .venv
@@ -19,6 +36,8 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 python run.py --help
 ```
+
+### 1.2 API credentials
 
 Real LLM calls require an exported `ANTHROPIC_API_KEY`. Either export it in your
 shell or copy `.env.example` to `.env`, fill in your key, and load it explicitly:
@@ -32,14 +51,18 @@ set +a
 ```
 
 **The terminal runner does not load `.env` automatically.** Do not commit API keys.
-No credentials are needed for offline tests, Planner OFF planning-only runs, or
-fake-provider migration with Planner OFF.
+No credentials are needed for offline tests or fake-provider migration.
 
-## Prepare the target repository
+The versions used for the experiments are listed in
+[Experiment environment](#72-experiment-environment).
+
+## 2. Target repository setup
 
 Keep the target checkout outside the CodeShift source tree. The examples below
 use a sibling checkout at `../braces-master`; replace it with your repository path.
 Use a fixed source version for comparisons.
+
+### 2.1 Install dependencies and verify tests
 
 Install dependencies in the **original target checkout**, not in `runs/.../work`:
 
@@ -70,20 +93,74 @@ Migration edits are made in the working copy; installing dependencies above does
 modify the original checkout's package files. Keep test and dependency setup
 consistent across experiments.
 
+### 2.2 Configure the checkout path
+
 `configs/braces.json` defaults to `../braces-master`. Pass `--repo-path` to override
 it, as in the examples below. Relative paths are resolved from your shell's
 current directory, not from the config file's directory.
 
-## React dashboard and API
+See [Adding a repository](#8-add-a-repository) for a new target and
+[Repository-specific setup](#73-repository-specific-setup) for regexp-tree.
+
+## 3. Run from the command line
+
+### 3.1 Exercise the pipeline without API calls
+
+```bash
+python run.py \
+  --config configs/braces.json \
+  --repo-path ../braces-master \
+  --provider fake --no-strict \
+  --seed-label smoke-1
+```
+
+The fake provider returns the JavaScript unchanged and estimates token usage.
+It tests orchestration, validation, repair limits, and rollback; it does **not**
+perform real type generation. Files can fail compilation even with `--no-strict`.
+A partial migration and exit status 1 are therefore possible and are not proof
+that the pipeline is broken. Inspect diagnostics and the final summary.
+
+### 3.2 Perform a real strict migration
+
+Export your API key first, then run:
+
+```bash
+python run.py \
+  --config configs/braces.json \
+  --repo-path ../braces-master \
+  --memory M0 --context C0 --repair R1 \
+  --provider anthropic --model claude-haiku-5-5 \
+  --seed-label real-strict-1
+```
+
+This incurs API usage for migration and any repair calls. Strict compilation is
+**enabled by default**. Omit `--no-strict` for actual evaluation. API success only
+means the model responded; compiler and behavioral results determine migration
+success.
+
+Use a **new `--seed-label` for each run**. It is an artifact label, not a model
+random seed. The runner requires a fresh output directory for each execution.
+
+See [Validation and repair](#5-validation-and-repair) for repair options and
+[Results and diagnostics](#6-results-and-diagnostics) for interpreting outcomes.
+
+## 4. Run with the frontend
 
 Build the React app and start the FastAPI backend from the repository root.
 FastAPI loads the repository's `.env` at startup. An exported
 `ANTHROPIC_API_KEY` takes precedence over the value in the file.
 
+### 4.1 Install and build
+
 ```bash
 python -m pip install -r requirements.txt
 npm --prefix frontend ci
 npm --prefix frontend run build
+```
+
+### 4.2 Start the backend and open the dashboard
+
+```bash
 python -m uvicorn codeshift.api:app --host 127.0.0.1 --port 8765
 ```
 
@@ -94,6 +171,8 @@ migration scope and uses dependencies installed in the checkout. Choose
 For a new repository, copy `configs/TEMPLATE.json` to a new file under
 `configs/` and edit its source folders and test command. Click **Refresh**
 below the config selector to update the dropdown.
+
+### 4.3 API endpoints
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -108,94 +187,13 @@ dashboard migration uses the same runner as `python run.py` and writes
 artifacts under `runs/dashboard/`. Terminal migrations continue to print
 their per-file progress as usual. API docs are available at `/docs`.
 
-## Run the baseline
+Complete [Backend setup](#1-backend-setup) and
+[Target repository setup](#2-target-repository-setup) before starting a run.
+The same [validation rules](#5-validation-and-repair) apply to CLI and dashboard runs.
 
-### 1. Check deterministic planning without migration
+## 5. Validation and repair
 
-```bash
-python run.py \
-  --config configs/braces.json \
-  --repo-path ../braces-master \
-  --planner off --planner-only \
-  --seed-label setup-plan-1
-```
-
-This analyzes the repository and saves a plan. It needs no API key or target
-compiler/test dependencies and does not create a working copy or invoke the
-Migration Agent or Validator.
-
-### 2. Exercise the pipeline without API calls
-
-```bash
-python run.py \
-  --config configs/braces.json \
-  --repo-path ../braces-master \
-  --planner off --provider fake --no-strict \
-  --seed-label smoke-1
-```
-
-The fake provider returns the JavaScript unchanged and estimates token usage.
-It tests orchestration, validation, repair limits, and rollback; it does **not**
-perform real type generation. Files can fail compilation even with `--no-strict`.
-A partial migration and exit status 1 are therefore possible and are not proof
-that the pipeline is broken. Inspect diagnostics and the final summary.
-
-### 3. Perform a real strict migration
-
-Export your API key first, then run:
-
-```bash
-python run.py \
-  --config configs/braces.json \
-  --repo-path ../braces-master \
-  --memory M0 --context C0 --repair R1 \
-  --planner off --provider anthropic --model claude-haiku-5-5 \
-  --seed-label real-strict-1
-```
-
-This incurs API usage for migration and any repair calls. Strict compilation is
-**enabled by default**. Omit `--no-strict` for actual evaluation. API success only
-means the model responded; compiler and behavioral results determine migration
-success.
-
-Use a **new `--seed-label` for each run**. It is an artifact label, not a model
-random seed. The runner requires a fresh output directory for each execution.
-
-## Optional LLM Planner
-
-The Analyzer always produces dependency information, symbols, and a deterministic
-order. Both Planner modes produce the same typed `MigrationPlan`, containing one
-`MigrationTask(file, constraints, rationale)` per source file.
-
-| Setting | Behavior |
-| --- | --- |
-| `--planner off` (default) | Analyzer order, empty constraints, rationale `"Analyzer-derived order"`; zero Planner LLM calls. |
-| `--planner on` | Anthropic generates task order, constraints, and rationale. JSON and exact source-file coverage are validated. |
-| `--planner-only` | Saves planning artifacts and exits before migration or validation, in either mode. |
-| `--planner-model` | Planner model, default `claude-haiku-5-5`; independent of Migration Agent `--model`. |
-| `--provider fake` | Disables real Migration Agent calls only. Planner ON still calls Anthropic. |
-
-Test real planning alone:
-
-```bash
-python run.py \
-  --config configs/braces.json \
-  --repo-path ../braces-master \
-  --planner on --planner-only \
-  --seed-label llm-plan-1
-```
-
-To run real planning followed by real migration, use `--planner on` in the real
-baseline command and choose a new seed label. Planner OFF is the baseline for
-memory/context/repair comparisons. Planner ON may add constraints even if it
-chooses the same file order.
-
-Malformed Planner JSON stops execution explicitly; it is a known reliability gap.
-Inspect `plan.json` for the raw response and recorded usage. The shared internal
-plan structure does not itself guarantee valid JSON from the LLM. There is no
-dynamic replanning or multi-file task execution.
-
-## Validation and repair behavior
+### 5.1 Validation lifecycle
 
 1. Run the original tests before migration. A failure emits a warning and marks the
    final verdict unsuccessful. Check `pre_migration_tests_ok` before interpreting
@@ -223,6 +221,8 @@ Compiler configuration is regenerated if rollback removes it. The generated
 settings include `allowJs: true`, `checkJs: false`, `noEmit: true`, and
 `skipLibCheck: true`; `strict` follows `--no-strict`.
 
+### 5.2 Repair and execution options
+
 | Flag | Effect |
 | --- | --- |
 | `--repair R2` | Bounded root-cause task repair; can patch the current file or an accepted direct dependency. Uses the same final-repair fallback as R1. |
@@ -234,44 +234,41 @@ settings include `allowJs: true`, `checkJs: false`, `noEmit: true`, and
 | `--context-budget N` | Context selection budget, default 16000; current C1 uses a character-based token estimate. |
 | `--runs-dir PATH` | Artifact root, default `runs`. |
 
-Exit status is 0 for a successful migration or planning-only run, and 1 for a
-completed but unsuccessful migration. Missing repository paths, handled planning
-failures, and task-level compiler infrastructure aborts return 2. Other setup/API
+Exit status is 0 for a successful migration, and 1 for a
+completed but unsuccessful migration. Missing repository paths and task-level
+compiler infrastructure aborts return 2. Other setup/API
 errors can still exit separately or produce a traceback without a complete result.
 
-## R2 root-cause repair
+### 5.3 R2 root-cause repair
 
-Use `--repair R2` to diagnose shared causes and repair either the current file
-or an already accepted direct dependency. R1 remains the default.
+With `--repair R2`, each repair call can patch the current file or an accepted
+direct dependency. R2 selects fresh dependency context independently of the
+context strategy and `--repair-context`. The default budget is two attempts per
+task; patches remain provisional until validation passes, otherwise they are
+rolled back together. R2 uses the same final-repair stage as R1 and records its
+context, diagnoses, and outcomes in `trace.jsonl`.
+
+### 5.4 M2 dependency memory
+
+M2 stores accepted type decisions, constraints, and resolved diagnostics by
+module. Migration and per-file repair prompts receive available records for
+direct imports. The trace records `memory_written` and `memory_recalled`.
 
 ```bash
-python run.py --config configs/regexp-tree.json \
-  --memory M0 --context C1 --repair R2 --planner off \
-  --provider anthropic --model claude-haiku-5-5 --seed-label r2-run-1
+python run.py --config configs/braces.json --memory M2 --context C0 --repair R1 \
+  --provider anthropic --model claude-haiku-5-5 --seed-label memory-1
 ```
 
-- R2 selects fresh direct-dependency context within `--context-budget`, independently
-  of C0/C1/C2 and `--repair-context`, which controls context reuse for R1 repairs.
-- Each attempt replaces one allowed file; the default limit is two attempts per task.
-  Tests, configuration, and unmigrated dependencies cannot be edited.
-- Patches remain provisional until task validation passes with no new repository
-  diagnostics and passing behavioral/export checks, including module convention
-  when enabled. Otherwise, task and dependency edits are rolled back together.
-- R2 uses the same final compilation-repair stage as R1. Context, diagnoses, repair
-  targets, and acceptance outcomes are recorded in `trace.jsonl`.
+## 6. Results and diagnostics
 
-## Artifacts and diagnostics
-
-Normal runs write to `runs/<repo>__<M>-<C>-<R>__<seed>/`. Planner ON adds
-`__planner-on`; planning-only adds `__planner-only`. Repair context ON adds
+Normal runs write to `runs/<repo>__<M>-<C>-<R>__<seed>/`. Repair context ON adds
 `__repair-context-on` and the setting is recorded in the run summary.
 
 | Artifact | Contents |
 | --- | --- |
-| `work/` | Migrated working copy with Git checkpoints for task-accepted files; absent in planning-only runs. Retained final-stage repairs are applied after those task checkpoints. |
-| `plan.json` | Common `plan.tasks`, Planner mode/model, raw response, usage, timing, and Analyzer/execution order. |
+| `work/` | Migrated working copy with Git checkpoints for task-accepted files. Retained final-stage repairs are applied after those task checkpoints. |
 | `trace.jsonl` | Task events, compiler diagnostics and process output, repair attempts, unresolved errors, and final outcomes. |
-| `result.json` | Completed-run summary and per-file outcomes; not produced by planning-only runs or early aborts. |
+| `result.json` | Completed-run summary and per-file outcomes; not produced by early aborts. |
 | `final_tests.log` | Final test output, capped at 20,000 characters with a marker when truncated. |
 
 `migration_success` requires final compilation and tests to pass and every intended
@@ -280,13 +277,14 @@ because rejected files are restored as JavaScript.
 
 `repair_iterations` counts task repairs only. `final_repair_iterations`,
 `final_repaired_files`, and `final_repair_usage` describe the separate final stage.
-Top-level LLM/token totals include task and final repairs; Planner usage is recorded
-separately under `planner`.
+Top-level LLM/token totals include task and final repairs.
 
-### Matched strategy trials
+## 7. Experiments and reproducibility
+
+### 7.1 Comparison setup
 
 Use the same pipeline commit, target checkout, dependency versions, model,
-strict mode, two per-file repairs, and Planner OFF for each comparison. Run
+strict mode and two per-file repairs for each comparison. Run
 two trials per configuration with distinct `--seed-label` values. Change the
 strategy being measured and keep the other run settings fixed.
 
@@ -299,9 +297,13 @@ The prepared targets use these upstream commits and source scopes.
 | `webpack-sources.json` | `42cee8e4cdc8893875ebad19580f25500c5ba527` | 27 | 89,991 |
 | `regexp-tree.json` | `ae3e1b2f82157437506983de680cf496e6c9e6be` | 45 | 404 |
 
+### 7.2 Experiment environment
+
 Each checkout has a package lock and uses Node 24.11.1, npm 11.6.2,
 TypeScript 7.0.2, tsx 4.23.15 and @types/node 24.19.2. Use the freshly
 prepared M0-C0-R1 run on the shared pipeline as the comparison baseline.
+
+### 7.3 Repository-specific setup
 
 Webpack runs its native Node test suite with the upstream mappings validation
 hook. Regexp-tree uses Jest with its original test files. Link the absent build directory to the current source with `ln -s src dist`
@@ -309,6 +311,8 @@ in a fresh regexp-tree checkout. The original package entry, analyzer and tests
 then resolve the same source files throughout the migration. The transformer loads migrated TypeScript inside Jest's VM.
 The generated parser is included in the 45 eligible files. Its large output
 may reach the model's generation limit.
+
+### 7.4 Recorded experiment metrics
 
 The trace saves the system prompt, migration and repair requests and responses,
 model stop reasons, and token usage per call. Per-file repair receives the
@@ -328,32 +332,9 @@ Other output formats still report suite status.
 assertions. Assertion counts identify code to review for safety. The summary
 also records whether the generated compiler config changed during the run.
 
-### M2 dependency memory
+See [Results and diagnostics](#6-results-and-diagnostics) for the artifact layout.
 
-M2 stores accepted type decisions, constraints, and resolved diagnostics by
-module. Migration and per-file repair prompts receive available records for
-direct imports. The trace records `memory_written` and `memory_recalled`.
-
-```bash
-python run.py --config configs/braces.json --memory M2 --context C0 --repair R1 \
-  --planner off --provider anthropic --model claude-haiku-5-5 --seed-label memory-1
-```
-
-## Troubleshooting
-
-| Symptom | Check |
-| --- | --- |
-| `repo not found` | Correct `--repo-path`; the config's default may point to another person's checkout. |
-| `ANTHROPIC_API_KEY is not set` | Export it or explicitly load `.env` in the same shell. For zero API calls, use Planner OFF and provider fake. |
-| TypeScript not installed | Install `typescript` in the original target checkout. |
-| `TS2688: Cannot find type definition file for 'node'` | Install `@types/node` in that checkout; `--no-strict` does not remove this requirement. |
-| Tests cannot load `tsx` | Install `tsx` in the target checkout and confirm its original test command and initialization hooks. |
-| Fake run rejects files with TS errors | Expected when unchanged JavaScript is not valid TypeScript; fake repair cannot fix types. |
-| `Planning failed` with a JSON parsing error | Inspect the raw response in `plan.json`. Use Planner OFF to isolate migration while Planner response reliability is improved. |
-| Compiler exits 127 / executable not found | Check the saved compiler stderr and target compiler installation. Update to the current Validator, which resolves relative working-copy paths correctly. |
-| Missing `result.json` | Check terminal output and the latest events in `trace.jsonl` for an early abort. |
-
-## Add a repository
+## 8. Add a repository
 
 1. Check out the target source version outside CodeShift and install its original
    dependencies plus `typescript`, `tsx`, and `@types/node` as above.
@@ -363,25 +344,41 @@ python run.py --config configs/braces.json --memory M2 --context C0 --repair R1 
 4. Use the actual test runner command, including setup hooks. Avoid conflating
    unrelated lint failures with behavioral tests; preserve the original test files.
 5. Verify original tests directly with the same `tsx` loader before spending on
-   migration. Then run planning-only, a fake smoke run, and a real strict baseline.
+   migration. Then run a fake smoke run and a real strict baseline.
 
-## Team handoff and verification
+## 9. Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| `repo not found` | Correct `--repo-path`; the config's default may point to another person's checkout. |
+| `ANTHROPIC_API_KEY is not set` | Export it or explicitly load `.env` in the same shell. For zero API calls, use provider fake. |
+| TypeScript not installed | Install `typescript` in the original target checkout. |
+| `TS2688: Cannot find type definition file for 'node'` | Install `@types/node` in that checkout; `--no-strict` does not remove this requirement. |
+| Tests cannot load `tsx` | Install `tsx` in the target checkout and confirm its original test command and initialization hooks. |
+| Fake run rejects files with TS errors | Expected when unchanged JavaScript is not valid TypeScript; fake repair cannot fix types. |
+| Compiler exits 127 / executable not found | Check the saved compiler stderr and target compiler installation. Update to the current Validator, which resolves relative working-copy paths correctly. |
+| Missing `result.json` | Check terminal output and the latest events in `trace.jsonl` for an early abort. |
+
+## 10. Verification and project layout
+
+### 10.1 Offline verification
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
 Tests use mocked LLM/compiler responses, plus temporary working-copy checks, with
-no API charges. They cover Planner ON/OFF, file coverage, compiler failures and
+no API charges. They cover file coverage, compiler failures and
 path handling, task repair, final repair, rollback of final patches, metrics,
 output artifacts, and unsuccessful CLI exit status. They do not establish real
 migration quality on additional repositories.
+
+### 10.2 Project layout
 
 | File | Responsibility |
 | --- | --- |
 | `codeshift/analyzer.py` | File discovery, dependency and symbol extraction, and deterministic order. |
 | `codeshift/imports.py` | Updates eligible literal imports when a file migrates. |
-| `codeshift/planner.py` | Optional Planner and common task/plan dataclasses. |
 | `codeshift/llm.py` | Shared Anthropic/fake client, Migration Agent prompts and response parsing. |
 | `codeshift/strategies.py` | Pluggable Memory and Context interfaces and implementations. |
 | `codeshift/validator.py` | Compilation and behavioral test execution. |
