@@ -48,7 +48,7 @@ class Checkout(BaseModel):
 class Migration(Checkout):
     memory: Literal["M0", "M2"] = "M0"
     context: Literal["C0", "C1", "C2"] = "C0"
-    repair: Literal["R0", "R1"] = "R1"
+    repair: Literal["R0", "R1", "R2"] = "R1"
     repair_context: bool = False
     provider: Literal["anthropic", "fake"] = "anthropic"
 
